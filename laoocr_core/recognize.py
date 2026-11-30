@@ -102,6 +102,37 @@ def page_segment_blocks(pil_img, min_block_height=20):
 
     return all_lines
 
+def load_lm(lm_corpus):
+    """Character/word n-gram LM from a text file or a folder of .gt.txt files; None without text."""
+    if not lm_corpus:
+        return None
+    lm = NgramLM(char_order=3, word_order=2)
+    if os.path.isdir(lm_corpus):
+        lm.train_from_gt_dir(lm_corpus)
+    else:
+        lm.train_from_file(lm_corpus)
+    return lm if lm.total_chars else None
+
+
+def make_decoder(inv_charset, beam_width, wordlist='', lm=None, lm_weight=0.5):
+    """(dawg_decoder for ctc_decode, description of the decoding).
+
+    Greedy for beam_width <= 1; plain CTC beam search (no decoder) without a word list or LM.
+    """
+    if beam_width <= 1:
+        return None, 'greedy'
+    method = f'beam (width={beam_width})'
+    if not wordlist and lm is None:
+        return None, method
+    decoder = DAWGDecoder.from_files(inv_charset=inv_charset, wordlist=wordlist or None,
+                                     lm=lm, lm_weight=lm_weight)
+    if decoder.word_dawg.word_count:
+        method += f' + DAWG ({decoder.word_dawg.word_count} words)'
+    if lm is not None:
+        method += f' + LM (weight={lm_weight})'
+    return decoder, method
+
+
 def recognize_line(model, pil_line, target_h, device, inv_charset,
                    beam_width=0, dawg_decoder=None):
     w, h = pil_line.size
@@ -153,39 +184,12 @@ def cmd_recognize(args):
         sys.exit(1)
 
     pil = Image.open(img_path).convert('L')
-    decode_method = 'beam' if beam_width > 1 else 'greedy'
-
-    dawg_decoder = None
-    wordlist_path = getattr(args, 'wordlist', '')
-    lm_corpus_path = getattr(args, 'lm_corpus', '')
-    lm_weight = getattr(args, 'lm_weight', 0.5)
-    if beam_width > 1:
-        lm = None
-        if lm_corpus_path:
-            lm = NgramLM(char_order=3, word_order=2)
-            if os.path.isdir(lm_corpus_path):
-                lm.train_from_gt_dir(lm_corpus_path)
-            else:
-                lm.train_from_file(lm_corpus_path)
-            if lm.total_chars == 0:
-                lm = None
-
-        dawg_decoder = DAWGDecoder.from_files(
-            inv_charset=inv_charset,
-            wordlist=wordlist_path if wordlist_path else None,
-            lm=lm,
-            lm_weight=lm_weight,
-        )
-        if dawg_decoder.word_dawg.word_count > 0 and lm:
-            decode_method = f'beam+DAWG+LM ({dawg_decoder.word_dawg.word_count} words)'
-        elif lm:
-            decode_method = 'beam+LM'
-        elif dawg_decoder.word_dawg.word_count > 0:
-            decode_method = f'beam+DAWG ({dawg_decoder.word_dawg.word_count} words)'
+    lm = load_lm(getattr(args, 'lm_corpus', '')) if beam_width > 1 else None
+    dawg_decoder, decode_method = make_decoder(inv_charset, beam_width, getattr(args, 'wordlist', ''),
+                                               lm, getattr(args, 'lm_weight', 0.5))
 
     print(f"\n  Image:  {img_path} ({pil.size[0]}x{pil.size[1]})")
-    print(f"  PSM:    {psm}  |  Decode: {decode_method}" +
-          (f" (width={beam_width})" if beam_width > 1 else ""))
+    print(f"  PSM:    {psm}  |  Decode: {decode_method}")
     print()
 
     if psm == 7 or psm == 13:

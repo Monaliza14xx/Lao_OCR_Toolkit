@@ -986,6 +986,15 @@ python3 torch_train.py recognize --model_name lao --image page.png \
 | **Number DAWG** | Recognizes integers, decimals, dates, currency, phone, time |
 | **Punctuation DAWG** | Validates placement, prevents repetition |
 
+`--beam_width` alone is a plain CTC prefix beam search: every alignment of a candidate text is summed, and a repeated character needs a blank between its two copies (so `100` and ນນ decode correctly). The DAWGs and the language model are added only with `--wordlist` or `--lm_corpus`. The word DAWG splits words at spaces, and written Lao mostly has none, so for Lao the language model is the more useful of the two.
+
+`compare` takes the same `--beam_width`, `--wordlist`, `--lm_corpus` and `--lm_weight` for its test-set tables (greedy by default); the decoding used is printed and written at the top of `report.md`:
+
+```bash
+python3 torch_train.py compare --models lao lao_v2 --custom_realworld_img_dir data/real-lines \
+    --beam_width 10 --lm_corpus data/lao-ground-truth --output_dir data/comparison-beam-lm
+```
+
 ### Language Model (N-gram)
 
 ```bash
@@ -1132,7 +1141,7 @@ pip install onnx>=1.14.0 onnxruntime>=1.15.0
 | `plot` | Training dashboard (`training_plot.png`, 6 panels) + up to 3 single charts | `--model_name` |
 | `inspection` | Export feature map images | `--model_name`, `--num_samples` |
 | `compare-inspection` | Side-by-side activation maps and predictions across models | `--pairs A:B …`, `--num_samples` |
-| `compare` | Compare logs and evaluate on custom set | `--models`, `--custom_img_dir`, `--custom_realworld_img_dir` |
+| `compare` | Compare logs and evaluate on custom set | `--models`, `--custom_img_dir`, `--custom_realworld_img_dir`, `--beam_width`, `--lm_corpus` |
 | `projection` | Vertical projection-profile alignment grids | `--models`, `--custom_img_dir` |
 | `wer-distribution` | WER grouped by ground-truth word count | `--model_name`, `--custom_dir` |
 | `confusion-matrix` | Per-character errors grouped by Lao component | `--model_name`, `--custom_dir` |
@@ -1354,10 +1363,9 @@ These are known issues in the current code. Keep them in mind when you read or r
 
 1. **Runs made before the padding fix are not comparable.** Older versions padded batches with black and gave CTC the full padded width, so models with right-to-left (`Lrx`, `Lbx`) or attention layers changed their predictions with the batch (296 of 400 lines in one test). The current code pads with white and passes every line's width to the model and to CTC, so batch size 1 and 64 give the same predictions. `--padding legacy` reproduces the old behaviour. In training mode, BatchNorm statistics still include the padding.
 2. **CER/WER are lenient by default.** Strict CER and CluER are now reported next to it (see [Evaluation](#evaluation)). `laoocr_core/metrics.py` normalizes both strings before scoring (NFC, removes zero-width characters, maps Thai lookalike vowels to Lao, strips trailing `.`/`,`/spaces) and counts visually similar Lao pairs (ດ/ຕ, ນ/ມ, ບ/ປ, ກ/ຖ, ຜ/ຝ, ພ/ຟ, ໃ/ໄ) as half an error. `tesseract_tools.py` uses plain Levenshtein distance. Compare numbers only when they come from the same scoring function. WER splits on spaces, which written Lao mostly doesn't use between words.
-3. **Beam search merges double letters.** The beam decoder (`recognize --beam_width > 1`) doesn't track whether a blank separated two identical characters, so `100` can come out as `10`. Greedy decoding is not affected; `evaluation` and `compare` always decode greedily.
-4. **No learning-rate schedule by default.** The learning rate stays constant unless you pass `--lr_scheduler plateau`.
-5. **Importing `.traineddata` weights is not supported.** There is no option to start from a `.traineddata` / `.lstm` model; train from scratch or continue from a PyTorch checkpoint (`--start_model`). `.traineddata` models are only used for comparison (`tesseract_tools.py compare`, `experiments/compare_cross.py`, which run the `tesseract` binary).
-6. **Early stopping can use training CER.** On logging steps where validation doesn't run, `--target_error_rate` is checked against the current training batch's CER.
+3. **No learning-rate schedule by default.** The learning rate stays constant unless you pass `--lr_scheduler plateau`.
+4. **Importing `.traineddata` weights is not supported.** There is no option to start from a `.traineddata` / `.lstm` model; train from scratch or continue from a PyTorch checkpoint (`--start_model`). `.traineddata` models are only used for comparison (`tesseract_tools.py compare`, `experiments/compare_cross.py`, which run the `tesseract` binary).
+5. **Early stopping can use training CER.** On logging steps where validation doesn't run, `--target_error_rate` is checked against the current training batch's CER.
 
 ---
 

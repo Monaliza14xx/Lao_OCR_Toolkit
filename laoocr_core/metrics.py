@@ -3,6 +3,7 @@ import os
 import random
 import math
 from datetime import datetime
+import numpy as np
 import torch
 
 # Lao character classes for CoER live in lao_classes.py (shared with the standalone scripts)
@@ -110,49 +111,73 @@ def ctc_greedy_decode(output):
         prev = p
     return decoded
 
-def ctc_beam_decode(output, beam_width=10, dawg_decoder=None):
-    """CTC beam search decode: [T, C] → list of label indices."""
-    log_probs = torch.nn.functional.log_softmax(output, dim=1).cpu()
-    T, C = log_probs.shape
-    BLANK = 0
+_NEG_INF = float('-inf')
 
-    beams = [(0.0, ())]
-    for t in range(T):
-        new_beams = {}
-        for log_p, prefix in beams:
-            for c in range(C):
-                c_lp = log_probs[t, c].item()
-                new_lp = log_p + c_lp
 
-                if c == BLANK:
-                    key = prefix
-                elif prefix and prefix[-1] == c:
-                    key = prefix
+def _log_add(a, b):
+    """log(exp(a) + exp(b)) without overflow."""
+    if a == _NEG_INF:
+        return b
+    if b == _NEG_INF:
+        return a
+    if a < b:
+        a, b = b, a
+    return a + math.log1p(math.exp(b - a))
+
+
+def ctc_beam_decode(output, beam_width=10, dawg_decoder=None, min_log_prob=-8.0):
+    """CTC prefix beam search: [T, C] logits → list of label indices (0 = blank).
+
+    Each candidate text (prefix) keeps two probabilities, summed over every alignment that
+    collapses to it: alignments ending in a blank and alignments ending in its last label.
+    The same label as the prefix's last one starts a new character only after a blank, so
+    double letters (ນນ) and repeated digits (2000) can be decoded; without a blank it is the
+    same character continuing.
+
+    With a `dawg_decoder`, candidates are ranked by CTC log-probability + `score_prefix` of the
+    whole prefix (a score of the prefix, not added up frame after frame), and the final beams by
+    CTC log-probability + `score_final`. At each frame, labels with a log-probability below
+    `min_log_prob` (default -8, p < 0.0003) are skipped, the frame's best label is always kept;
+    this keeps a trained model's search to about one label per frame.
+    """
+    log_probs = torch.nn.functional.log_softmax(output.float(), dim=1).cpu().numpy()
+    beams = {(): (0.0, _NEG_INF)}   # prefix → (log P ending in blank, log P ending in its last label)
+    scores = {}                     # prefix → dawg_decoder.score_prefix, computed once
+
+    def prefix_score(prefix):
+        if dawg_decoder is None:
+            return 0.0
+        if prefix not in scores:
+            scores[prefix] = dawg_decoder.score_prefix(prefix)
+        return scores[prefix]
+
+    def add(table, prefix, blank=_NEG_INF, label=_NEG_INF):
+        b, nb = table.get(prefix, (_NEG_INF, _NEG_INF))
+        table[prefix] = (_log_add(b, blank), _log_add(nb, label))
+
+    for row in log_probs:
+        labels = np.flatnonzero(row >= min_log_prob).tolist() or [int(row.argmax())]
+        nxt = {}
+        for prefix, (pb, pnb) in beams.items():
+            p_all = _log_add(pb, pnb)
+            last = prefix[-1] if prefix else None
+            for c in labels:
+                lp = float(row[c])
+                if c == 0:
+                    add(nxt, prefix, blank=p_all + lp)
+                elif c == last:
+                    add(nxt, prefix, label=pnb + lp)            # the same character continues
+                    add(nxt, prefix + (c,), label=pb + lp)      # a new one, after a blank
                 else:
-                    key = prefix + (c,)
+                    add(nxt, prefix + (c,), label=p_all + lp)
+        ranked = sorted(nxt.items(), key=lambda kv: _log_add(*kv[1]) + prefix_score(kv[0]), reverse=True)
+        beams = dict(ranked[:beam_width])
 
-                if dawg_decoder and key != prefix:
-                    dawg_bonus = dawg_decoder.score_prefix(key)
-                    new_lp += dawg_bonus
+    def final_score(kv):
+        prefix, (pb, pnb) = kv
+        return _log_add(pb, pnb) + (dawg_decoder.score_final(prefix) if dawg_decoder is not None else 0.0)
 
-                if key not in new_beams or new_beams[key] < new_lp:
-                    new_beams[key] = new_lp
-
-        beams = sorted(new_beams.items(), key=lambda x: x[1], reverse=True)[:beam_width]
-        beams = [(lp, pf) for pf, lp in beams]
-
-    if not beams:
-        return []
-
-    if dawg_decoder:
-        scored = []
-        for lp, prefix in beams:
-            final_bonus = dawg_decoder.score_final(prefix)
-            scored.append((lp + final_bonus, prefix))
-        scored.sort(key=lambda x: x[0], reverse=True)
-        return list(scored[0][1])
-
-    return list(beams[0][1])
+    return list(max(beams.items(), key=final_score)[0]) if beams else []
 
 def ctc_decode(output, beam_width=0, dawg_decoder=None):
     if beam_width <= 1:

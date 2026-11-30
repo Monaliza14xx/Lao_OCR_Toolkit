@@ -6,7 +6,7 @@ import torch
 import numpy as np
 from PIL import Image, ImageDraw
 from laoocr_core.model import build_model
-from laoocr_core.recognize import recognize_line
+from laoocr_core.recognize import recognize_line, load_lm, make_decoder
 from laoocr_core.metrics import TrainingLogger, edit_distance, align_strings, get_component_type, LAO_COMPONENT_MAP, compute_component_metrics
 from laoocr_core.plotting import DashboardPlotter
 
@@ -101,8 +101,15 @@ def cmd_compare(args):
     out_dir = getattr(args, 'output_dir', 'data/comparison')
     os.makedirs(out_dir, exist_ok=True)
     
+    beam_width = getattr(args, 'beam_width', 0)
+    wordlist = getattr(args, 'wordlist', '')
+    lm_weight = getattr(args, 'lm_weight', 0.5)
+    lm = load_lm(getattr(args, 'lm_corpus', '')) if beam_width > 1 and (custom_dir or realworld_dir) else None
+    decode_method = make_decoder({}, beam_width, wordlist, lm, lm_weight)[1]
+
     print(f"  Models to compare: {', '.join(models)}")
     print(f"  Output directory:  {out_dir}")
+    print(f"  Test-set decoding: {decode_method}")
     print()
     
     def safe_float(v):
@@ -596,7 +603,8 @@ def cmd_compare(args):
                 model.eval()
                 
                 inv_charset = {v: k for k, v in ckpt['charset'].items()}
-                
+                dawg_decoder = make_decoder(inv_charset, beam_width, wordlist, lm, lm_weight)[0]
+
                 target_h = 48
                 import re
                 m = re.match(r'\[?\d+,(\d+),', ckpt.get('net_spec', ''))
@@ -620,7 +628,7 @@ def cmd_compare(args):
                     
                 for img_f, truth in iterator:
                     pil = Image.open(img_f).convert('L')
-                    pred = recognize_line(model, pil, target_h, device, inv_charset, beam_width=0, dawg_decoder=None)
+                    pred = recognize_line(model, pil, target_h, device, inv_charset, beam_width, dawg_decoder)
                     
                     all_preds[model_name][img_f] = pred
                     
@@ -991,7 +999,8 @@ def cmd_compare(args):
             
         with open(report_md, 'w', encoding='utf-8') as f:
             f.write("# 🧪 Model Comparison Analytics\n\n")
-            
+            f.write(f"Test-set decoding: {decode_method}\n\n")
+
             # 1. Training Split
             f.write("## 🏋️ Training Split (from Logs)\n")
             f.write("| Model | Iteration | Epoch | Loss | CER | WER | Accuracy |\n")

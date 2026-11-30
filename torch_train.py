@@ -245,6 +245,14 @@ Get help for a subcommand:
     p.add_argument('--report', default='', metavar='FILE', help='Export detailed model comparison report to Markdown')
     p.add_argument('--tess_models_dir', default='', metavar='DIR', help='Directory with .traineddata models to include in comparison')
     p.add_argument('--no-plots', dest='no_plots', action='store_true', help='Skip generating matplotlib comparison plots')
+    p.add_argument('--beam_width', type=int, default=0, metavar='N',
+                   help='Test-set decoding: 0 = greedy (default), N > 1 = CTC beam search of width N')
+    p.add_argument('--wordlist', default='', metavar='FILE',
+                   help='Beam search: word list for DAWG scoring (words are split at spaces)')
+    p.add_argument('--lm_corpus', default='', metavar='PATH',
+                   help='Beam search: text file or .gt.txt folder for a character n-gram language model')
+    p.add_argument('--lm_weight', type=float, default=0.5, metavar='W',
+                   help='Beam search: language model weight (default: 0.5)')
 
     # projection
     p = sub.add_parser('projection', help='Generate vertical projection profile alignment grids for model predictions on custom datasets')
