@@ -543,6 +543,133 @@ class ResNet18Backbone(nn.Module):
         return x
 
 
+# ── PP-OCRv6-tiny recogniser: Pp6t backbone, Ap pooling, Ppx head ─────────────────────────────
+# Same layers, shapes and parameter names' order as PaddleOCR's PP-OCRv6-tiny text recogniser
+# (Hugging Face transformers PPOCRV6TinyRecForTextRecognition, PP-LCNetV4 "small stem"), in the
+# inference form (one plain depthwise conv where Paddle trains re-parameterisable branches).
+
+def _conv_bn(in_c, out_c, k, stride=1, groups=1):
+    return nn.Sequential(nn.Conv2d(in_c, out_c, k, stride, (k - 1) // 2, groups=groups, bias=False),
+                         nn.BatchNorm2d(out_c))
+
+
+class _PPSqueezeExcite(nn.Module):
+    """PP-LCNetV4 SE: mean → 1×1 conv (C/4) → ReLU → 1×1 conv → hardsigmoid, × input.
+    With widths, the mean only covers each line's real columns."""
+
+    def __init__(self, c, reduction=4):
+        super().__init__()
+        self.fc1 = nn.Conv2d(c, c // reduction, 1)
+        self.fc2 = nn.Conv2d(c // reduction, c, 1)
+
+    def forward(self, x, widths=None):
+        if widths is None:
+            s = x.mean((2, 3), keepdim=True)
+        else:
+            keep = (torch.arange(x.size(3), device=x.device).unsqueeze(0)
+                    < widths.to(x.device).unsqueeze(1)).to(x.dtype)[:, None, None, :]
+            s = (x * keep).sum((2, 3), keepdim=True) / (keep.sum((2, 3), keepdim=True) * x.size(2))
+        return x * nn.functional.hardsigmoid(self.fc2(nn.functional.relu(self.fc1(s))))
+
+
+class _PPLcnV4Layer(nn.Module):
+    """PP-LCNetV4 depthwise-separable layer: 3×3 depthwise conv (stride s), optional SE, then a
+    1×1 conv to 2C → GELU → 1×1 conv to C_out. Residual when C_in = C_out and the stride is 1."""
+
+    def __init__(self, in_c, out_c, stride=(1, 1), se=False):
+        super().__init__()
+        self.stride = _pair(stride)
+        self.residual = in_c == out_c and self.stride == (1, 1)
+        self.token = (nn.Conv2d(in_c, in_c, 3, 1, 1, groups=in_c) if self.residual
+                      else _conv_bn(in_c, in_c, 3, self.stride, groups=in_c))
+        self.se = _PPSqueezeExcite(in_c) if se else None
+        self.channel1 = _conv_bn(in_c, 2 * in_c, 1)
+        self.channel2 = _conv_bn(2 * in_c, out_c, 1)
+
+    def forward(self, x, widths=None):
+        if widths is not None:                 # the 3×3 conv sees zeros past the line end
+            x = _mask_width(x, widths, 0.0)
+        x = self.token(x)
+        if self.se is not None:
+            x = self.se(x, widths)
+        y = self.channel2(nn.functional.gelu(self.channel1(x)))
+        return x + y if self.residual else y
+
+
+class PPOCRv6TinyBackbone(nn.Module):
+    """Pp6t: the PP-OCRv6-tiny CNN (PP-LCNetV4, 0.51M parameters).
+
+    Stem: 3×3 conv-BN (stride 2) → GELU → 3×3 conv-BN (stride 2), 24 then 48 channels.
+    Stages (blocks of _PPLcnV4Layer, ✓ = SE):
+      1: 48 ✓            2: 48
+      3: 48→96 (stride 2,1), 96 ✓, 96
+      4: 96→160 (stride 2,1), 160 ✓, 160, 160
+    Height /16 and width /4: a 48 px line leaves 3 rows × W/4 columns × 160 channels. In
+    PP-OCRv6-tiny, `Ap3,2` (average the 3 rows, halve the width) and `Ppx5,80` follow.
+    """
+    uses_lengths = True
+    STAGES = [[(48, 48, 1, True)],
+              [(48, 48, 1, False)],
+              [(48, 96, (2, 1), False), (96, 96, 1, True), (96, 96, 1, False)],
+              [(96, 160, (2, 1), False), (160, 160, 1, True), (160, 160, 1, False), (160, 160, 1, False)]]
+
+    def __init__(self, in_c):
+        super().__init__()
+        self.stem1 = _conv_bn(in_c, 24, 3, 2)
+        self.stem2 = _conv_bn(24, 48, 3, 2)
+        self.layers = nn.ModuleList(_PPLcnV4Layer(i, o, s, se) for stage in self.STAGES for i, o, s, se in stage)
+        self.out_channels = 160
+
+    def out_width(self, w):
+        return _conv_like_width(_conv_like_width(w, 3, 2, 1), 3, 2, 1)
+
+    @staticmethod
+    def out_height(h):
+        for _ in range(4):                     # two stride-2 stem convs + two (2,1) stages
+            h = (h - 1) // 2 + 1
+        return h
+
+    def forward(self, x, lengths=None):
+        w = lengths
+        for i, conv in enumerate((self.stem1, self.stem2)):
+            if w is not None:
+                x = _mask_width(x, w, 0.0)
+                w = _conv_like_width(w, 3, 2, 1)
+            x = conv(x)
+            if i == 0:
+                x = nn.functional.gelu(x)
+        if w is not None:
+            w = w.clamp(1, x.size(3))
+        for layer in self.layers:
+            x = layer(x, w)
+        return x
+
+
+class PPConvHead(nn.Module):
+    """Ppx<k>,<mid>: PP-OCRv6-tiny head along the line, no recurrence.
+
+    Depthwise 1-D conv (kernel k) → BN → hardswish → 1×1 conv → BN → hardswish → Linear(mid).
+    The class layer is the following `O1c###`. Each frame sees k neighbouring frames.
+    """
+    uses_lengths = True
+
+    def __init__(self, c, k=5, mid=80):
+        super().__init__()
+        self.dw = nn.Conv1d(c, c, k, padding=k // 2, groups=c, bias=False)
+        self.bn1 = nn.BatchNorm1d(c)
+        self.pw = nn.Conv1d(c, c, 1, bias=False)
+        self.bn2 = nn.BatchNorm1d(c)
+        self.fc = nn.Linear(c, mid)
+
+    def forward(self, x, lengths=None):                       # x: (B, T, C)
+        if lengths is not None:                               # the conv sees zeros past the line end
+            x = x.masked_fill(~_seq_mask(lengths, x.size(1), x.device).unsqueeze(-1), 0.0)
+        x = x.transpose(1, 2)
+        x = nn.functional.hardswish(self.bn1(self.dw(x)))
+        x = nn.functional.hardswish(self.bn2(self.pw(x)))
+        return self.fc(x.transpose(1, 2))
+
+
 def reparameterize_model(model):
     """Fuse every reparameterisable branch (Lcn4 token mixers) for inference. Call after
     model.eval(); the fused model gives the same outputs in eval mode. Returns the model."""
@@ -581,11 +708,11 @@ def module_out_width(module, w):
         return module.out_width(w)
     if isinstance(module, nn.Conv2d):
         return _conv_like_width(w, module.kernel_size, module.stride, module.padding, module.dilation)
-    if isinstance(module, nn.MaxPool2d):
+    if isinstance(module, (nn.MaxPool2d, nn.AvgPool2d)):
         if module.ceil_mode:
             raise NotImplementedError('ceil_mode pooling is not used by the VGSL parser')
         return _conv_like_width(w, module.kernel_size, module.stride or module.kernel_size,
-                                module.padding, module.dilation)
+                                module.padding, getattr(module, 'dilation', 1))
     if isinstance(module, nn.Sequential):
         for child in module:
             w = module_out_width(child, w)
@@ -701,6 +828,30 @@ def build_model(spec, num_classes):
             layers.append(net)
             cur_h = net.out_height(cur_h)
             in_c = net.out_channels
+            continue
+        # ── PP-OCRv6-tiny CNN (PP-LCNetV4): Pp6t ──
+        if tok == 'Pp6t':
+            net = PPOCRv6TinyBackbone(in_c)
+            layers.append(net)
+            cur_h = net.out_height(cur_h)
+            in_c = net.out_channels
+            continue
+        # ── Average pool, stride = kernel: Ap<ky>,<kx> ──
+        m = re.match(r'^Ap(\d+),(\d+)$', tok)
+        if m:
+            ky, kx = int(m.group(1)), int(m.group(2))
+            layers.append(nn.AvgPool2d((ky, kx)))
+            cur_h //= ky
+            continue
+        # ── PP-OCRv6-tiny head along the line: Ppx<k>,<mid> ──
+        m = re.match(r'^Ppx(\d+),(\d+)$', tok)
+        if m:
+            k, mid = int(m.group(1)), int(m.group(2))
+            if not is_seq:
+                layers.append(CollapseH())
+                rnn_in, is_seq = in_c * cur_h, True
+            layers.append(PPConvHead(rnn_in or in_c, k, mid))
+            rnn_in = in_c = mid
             continue
         # ── Asymmetric MaxPool: Mpa<ky>,<kx>,<sy>,<sx>,<py>,<px> ──
         m = re.match(r'^Mpa(\d+),(\d+),(\d+),(\d+),(\d+),(\d+)$', tok)

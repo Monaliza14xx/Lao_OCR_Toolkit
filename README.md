@@ -1052,6 +1052,9 @@ Layer breakdown:
 | `Fc<N>` | Dense / fully-connected: Linear(N) + ReLU | Seq | `Fc256` |
 | `O<d>c<N>` | Output: Linear layer, N = class count (`###` = auto) | Seq | `O1c###` |
 | `Lcn4[s],C,D[,SY,SX]` | LCNetV4-style stage: (3×3 conv to C channels with stride SY,SX if C or the stride changes), then D blocks of re-parameterisable 3×3 depthwise conv (+ SE with `s`) and a residual 1×1 ×2 channel mixer. Output stays 4-D, so any collapse token can follow | CNN | `Lcn4,48,2`, `Lcn4s,64,1,2,1` |
+| `Pp6t` | The PP-OCRv6-tiny CNN (PP-LCNetV4): stem of two 3×3 conv-BN with stride 2 (24, 48 channels), then 4 stages of depthwise-separable layers (48, 48, 96, 160 channels; SE in 3 of them; the first layer of stages 3 and 4 halves the height). Rows /16, columns /4, 160 channels; 0.51M parameters. Output stays 4-D | CNN | `Pp6t` |
+| `ApY,X` | AvgPool2d with stride = kernel | CNN | `Ap3,2` |
+| `Ppx<k>,<mid>` | PP-OCRv6-tiny head along the line, no recurrence: depthwise 1-D conv (kernel k) → BN → hardswish → 1×1 conv → BN → hardswish → Linear(mid). The class layer is the following `O1c###` | Seq | `Ppx5,80` |
 | `Res18,W[,SX]` | ResNet18 backbone (4 stages × 2 basic blocks, widths W, 2W, 4W, 8W; BatchNorm, ReLU). The stem is a 3×3 conv with stride (2, SX) and no padding in x, so T = W/SX (default SX = 3, the same T as `Mp3,3`); the later stages use stride (2,1). A 64 px line reaches the collapse with 4 rows. `Res18,64` is the standard 11.17M-parameter ResNet18 (1-channel input). Output stays 4-D. Use SX ≤ 4: a stock ResNet18 (T = W/32) leaves fewer frames than labels | CNN | `Res18,16`, `Res18,32,2` |
 
 > **Note:** If a sequence layer follows a 2-D CNN layer without a height-collapse token, the
@@ -1072,6 +1075,13 @@ Layer breakdown:
 
 # With Dense layer (bottleneck between LSTMs)
 --net_spec "[1,48,0,1 Ct3,3,16 Bn Mp3,3 Lfys64 Lfx96 Fc256 D40 Lrx96 Lfx512 O1c###]"
+
+# PP-OCRv6-tiny recogniser (553,364 parameters with 80 classes, one frame per 8 px; the same
+# layers and outputs as the official model, with a grey instead of an RGB input)
+--net_spec "[1,48,0,1 Pp6t Ap3,2 Ppx5,80 O1c###]"
+
+# PP-OCRv6-tiny CNN with the column LSTM and a BiLSTM (one frame per 4 px)
+--net_spec "[1,48,0,1 Pp6t Lfys64 Lbx96 Lbx384 O1c###]"
 
 # LCNetV4-style CNN backbone (~1.02M params at 80 classes, 11 rows reach Lfys, T = W/3)
 --net_spec "[1,64,0,1 Lcn4,24,1 Mp3,3 Lcn4,48,2 Lcn4,64,1,2,1 Lfys64 Lfx96 Lrx96 Lfx384 O1c###]"
