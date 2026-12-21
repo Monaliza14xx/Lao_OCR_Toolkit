@@ -146,6 +146,10 @@ Get help for a subcommand:
                    help='Optimizer algorithm                        (default: Adam)')
     g.add_argument('--learning_rate', type=float, default=0.002, metavar='LR',
                    help='Initial learning rate                      (default: 0.002)')
+    g.add_argument('--grad_accum', type=int, default=1, metavar='N',
+                   help='Split each batch into N equal parts and add up their gradients before one '
+                        'update: the same update as --batch_size, with about 1/N of the GPU memory. '
+                        '--batch_size must divide by N (default: 1)')
     g.add_argument('--momentum', type=float, default=0.9, metavar='M',
                    help='Momentum - only used with SGD              (default: 0.9)')
     g.add_argument('--weight_decay', type=float, default=0.0, metavar='WD',

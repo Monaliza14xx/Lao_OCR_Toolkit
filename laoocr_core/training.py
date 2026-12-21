@@ -52,9 +52,26 @@ def _save(model, optimizer, it, ds, args, path, scheduler=None):
     torch.save(ckpt, path)
     print(f"  ✓ Saved: {path}")
 
+def _split_batch(imgs, labels, ilens, tlens, parts):
+    """Cut a batch into equal parts; labels are all lines' labels joined, so cut them by length."""
+    if parts == 1:
+        yield imgs, labels, ilens, tlens
+        return
+    size = imgs.shape[0] // parts
+    ends = torch.cumsum(tlens, 0)
+    for k in range(parts):
+        a, b = k * size, (k + 1) * size
+        la, lb = (int(ends[a - 1]) if a else 0), int(ends[b - 1])
+        yield imgs[a:b], labels[la:lb], ilens[a:b], tlens[a:b]
+
+
 def cmd_training(args):
     """Start GPU training with PyTorch."""
     p = resolve_paths(args)
+    accum = getattr(args, 'grad_accum', 1)
+    if accum < 1 or args.batch_size % accum:
+        print(f"Error: --batch_size {args.batch_size} must divide by --grad_accum {accum}.")
+        sys.exit(1)
     seed = getattr(args, 'seed', None)
     if seed is not None:      # before anything random: model init, shuffling
         set_seed(seed)
@@ -72,7 +89,8 @@ def cmd_training(args):
         print(f"  GPU Memory:      {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB")
     print(f"  Model:           {args.model_name}")
     print(f"  NET_SPEC:        {args.net_spec}")
-    print(f"  Batch Size:      {args.batch_size}")
+    print(f"  Batch Size:      {args.batch_size}" +
+          (f" (gradients of {accum} parts of {args.batch_size // accum} added up)" if accum > 1 else ""))
     print(f"  Learning Rate:   {args.learning_rate}")
     print(f"  Max Iterations:  {args.max_iterations}")
     print(f"  Target CER:      {args.target_error_rate}")
@@ -258,19 +276,24 @@ def cmd_training(args):
             if iteration >= max_iter: break
             imgs, labels = imgs.to(device), labels.to(device)
 
-            out = model(imgs) if legacy_pad else model(imgs, ilens)
-            if out.dim() == 4:
-                B, C, H, W = out.shape
-                out = out.permute(0, 3, 1, 2).contiguous().view(B, W, C * H)
-
-            lp = F.log_softmax(out, dim=2).permute(1, 0, 2)
-            T = lp.shape[0]
-            ail = (torch.full((lp.shape[1],), T, dtype=torch.long) if legacy_pad
-                   else output_lengths(model, ilens, T))
-
-            loss = ctc_loss_fn(lp, labels, ail, tlens)
+            # With --grad_accum N each part's mean loss is divided by N, so the summed gradient
+            # equals the whole batch's (CTC 'mean' averages over lines; parts are equal in size).
             optimizer.zero_grad()
-            loss.backward()
+            loss = 0.0
+            for p_imgs, p_labels, p_ilens, p_tlens in _split_batch(imgs, labels, ilens, tlens, accum):
+                out = model(p_imgs) if legacy_pad else model(p_imgs, p_ilens)
+                if out.dim() == 4:
+                    B, C, H, W = out.shape
+                    out = out.permute(0, 3, 1, 2).contiguous().view(B, W, C * H)
+
+                lp = F.log_softmax(out, dim=2).permute(1, 0, 2)
+                T = lp.shape[0]
+                ail = (torch.full((lp.shape[1],), T, dtype=torch.long) if legacy_pad
+                       else output_lengths(model, p_ilens, T))
+
+                part_loss = ctc_loss_fn(lp, p_labels, ail, p_tlens) / accum
+                part_loss.backward()
+                loss = loss + part_loss.detach()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimizer.step()
 

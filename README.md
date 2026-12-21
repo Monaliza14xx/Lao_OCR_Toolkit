@@ -545,6 +545,7 @@ python3 torch_train.py training --model_name lao \
 | `--momentum` | `0.9` | Momentum value (if `--optimizer SGD`) |
 | `--weight_decay` | `0.0` | Weight decay / L2 penalty |
 | `--batch_size` | `64` | Training batch size |
+| `--grad_accum` | `1` | Split each batch into N parts and add up their gradients: the same update as `--batch_size`, with about 1/N of the GPU memory (for long lines that run out of memory) |
 | `--max_iterations` | `10000` | Maximum training steps |
 | `--epochs` | `0` (off) | Train for N epochs (overrides `--max_iterations`) |
 | `--target_error_rate` | `0.01` | Stop early when CER reaches this value |
