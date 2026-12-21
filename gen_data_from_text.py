@@ -760,6 +760,19 @@ _AUGMENTATION_PRESETS = {
         'bg_std': 6.4,               # Real paper std (Phase 1)
         'rotation_max_angle': 3.96,  # Calibrated from skew range ±1.97°
     },
+    'doc-scan': {
+        '_description': 'Deskewed 300-DPI office scans: clean paper, straight, cropped to the ink',
+        'noise_prob': 0.2, 'blur_prob': 0.2, 'augment_prob': 0.3,
+        'noise_intensity': 0.01, 'blur_radius': 0.5,
+        'brightness_max': 3.0, 'contrast_max': 0.1, 'morph_prob': 0.3,
+        'jpeg_quality_range': [80, 95],
+        'uneven_illumination_prob': 0.05,
+        'colored_ink_prob': 0.0,
+        'paper_texture_prob': 0.0,
+        'bg_mean': 255.0, 'bg_std': 0.0,
+        'rotation_max_angle': 0.6,
+        'tight_crop': True,
+    },
 }
 
 
@@ -784,6 +797,20 @@ def apply_preset_augmentation(img, preset_name):
                          f"Choose from: {list(_AUGMENTATION_PRESETS.keys())}")
     img = augment_image(img, rotation_max_angle=0, **preset_base_params(preset_name))
     return apply_realworld_augmentations(img, preset_name)
+
+
+def crop_to_ink(img):
+    """Crop to the ink with a small random margin, as line crops from a scanned page are."""
+    a = np.array(img.convert('L'), dtype=float)
+    ink = a < np.percentile(a, 90) - 70
+    rows, cols = np.where(ink.any(axis=1))[0], np.where(ink.any(axis=0))[0]
+    if rows.size == 0:
+        return img
+    h = rows[-1] - rows[0] + 1
+    pad = lambda lo, hi: int(round(random.uniform(lo, hi) * h))
+    return img.crop((max(0, int(cols[0]) - pad(0.1, 0.35)), max(0, int(rows[0]) - pad(0.06, 0.18)),
+                     min(img.width, int(cols[-1]) + 1 + pad(0.1, 0.35)),
+                     min(img.height, int(rows[-1]) + 1 + pad(0.06, 0.18))))
 
 
 def apply_realworld_augmentations(img, preset_name):
@@ -818,6 +845,8 @@ def apply_realworld_augmentations(img, preset_name):
     if max_rot > 0 and p.get('augment_prob', 0) > 0 and random.random() < p['augment_prob']:
         img = random_rotation(img, max_angle=max_rot)
 
+    if p.get('tight_crop'):
+        img = crop_to_ink(img)
     return img
 
 
@@ -1199,6 +1228,8 @@ Examples:
                         help='Secondary font file(s) for numbers/symbols (.ttf/.otf). Defaults to TimesNewRoman.ttf if available.')
     parser.add_argument('--count', type=int, default=1000, help='Number of samples to generate')
     parser.add_argument('--prefix', default='synth', help='Filename prefix (default: synth)')
+    parser.add_argument('--no_repeat', action='store_true',
+                        help='Use each corpus line at most once (default: pick lines at random, repeats allowed)')
 
     # Augmentation preset (Phase 2: real-world calibrated)
     parser.add_argument('--preset', default=None,
@@ -1206,7 +1237,7 @@ Examples:
                         help=('Augmentation preset. Overrides --noise/--blur/--augment and '
                               'enables real-world augmentations (JPEG artifacts, paper texture, '
                               'uneven illumination, colored ink). '
-                              'Choices: clean | scan-mild | scan-heavy | real-match. '
+                              'Choices: clean | scan-mild | scan-heavy | real-match | doc-scan. '
                               'real-match is calibrated from Phase 1 analysis of 50 real '
                               'Lao document lines (noise_σ=11.75, contrast=0.773).'))
 
@@ -1379,7 +1410,12 @@ Examples:
                font_sizes=font_sizes, output_dir=args.output_dir, ext=args.ext,
                to_lstmf=args.to_lstmf, prefix=args.prefix, seed=args.seed,
                preset=args.preset, aug=aug)
-    tasks = [(i, random.choice(lines)) for i in range(args.count)]
+    if args.no_repeat:
+        if args.count > len(lines):
+            print(f"  Note: only {len(lines)} lines, so {len(lines)} samples instead of {args.count}")
+        tasks = list(enumerate(random.sample(lines, min(args.count, len(lines)))))
+    else:
+        tasks = [(i, random.choice(lines)) for i in range(args.count)]
 
     t0 = time.time()
     done = 0
