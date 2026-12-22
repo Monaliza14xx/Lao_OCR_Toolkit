@@ -9,9 +9,10 @@ Reads the LaoOCRBench layout that predict_lines.py writes (GT <id>.gt.txt, predi
 
     python3 experiments/coer_preds.py --gt data/test_law --pred data/preds/*   # every model folder
 
-Text is prepared as eval.py does it (NFC, no zero-width characters, single spaces); then the
-alignment and classes of `torch_train.py compare` are used (laoocr_core align_strings,
-compute_component_metrics, lao_classes). CoER of a class = (substituted + deleted GT characters
+Text is prepared as eval.py does it (NFC, no zero-width characters, single spaces) and nothing
+more: unlike `torch_train.py compare`, ໍ+າ is not merged into ຳ and a trailing . or , still counts,
+so CoER follows the same strict rule as eval.py's CER. The alignment and classes are compare's
+(laoocr_core align_strings, compute_component_metrics, lao_classes). CoER of a class = (substituted + deleted GT characters
 of the class + inserted predicted characters of the class) / GT characters of the class, so it can
 pass 100% when a model inserts many characters of a rare class. CER is the corpus CER of eval.py.
 A missing prediction file counts as an empty line, as in eval.py.
@@ -74,7 +75,8 @@ def score(gt_dir, pred_dir):
             hyp, missing = '', missing + 1
         edits += levenshtein(ref, hyp)
         chars += len(ref)
-        for c, s in compute_component_metrics(align_strings(hyp, ref)).items():
+        # lists, not strings: align_strings would otherwise normalize them (merge ໍ+າ, drop trailing . ,)
+        for c, s in compute_component_metrics(align_strings(list(hyp), list(ref))).items():
             stats[c][0] += s['errors']
             stats[c][1] += s['total']
     return len(ids), missing, edits / max(chars, 1), stats
