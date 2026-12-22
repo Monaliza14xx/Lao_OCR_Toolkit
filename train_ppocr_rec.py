@@ -24,7 +24,8 @@ any transformers checkpoint of the same model, a .pt state dict (e.g. OpenThai's
 pytorch/rec_weights.pt, a tiny model), or "none" for random weights. Tensors whose shape
 does not match (the output layer) start fresh.
 
-Output dir: best/ (transformers checkpoint, lowest val CER), rec.onnx, rec_dict.txt, det.onnx.
+Output dir: best/ (transformers checkpoint, lowest val CER), rec.onnx, rec_dict.txt, det.onnx,
+train_args.json and train.log (everything the train command prints, written as it goes).
 """
 
 import argparse
@@ -249,7 +250,31 @@ def evaluate(model, loader, chars, device, show=0):
     return errors / max(total, 1), shown
 
 
+class _Tee:
+    """Writes to the screen and to a log file, flushing both on every write so the log stays current."""
+
+    def __init__(self, stream, path):
+        self.stream, self.file = stream, open(path, 'w', encoding='utf-8')
+
+    def write(self, s):
+        self.stream.write(s)
+        self.file.write(s)
+        self.stream.flush()
+        self.file.flush()
+        return len(s)
+
+    def flush(self):
+        self.stream.flush()
+        self.file.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
 def cmd_train(args):
+    os.makedirs(args.out, exist_ok=True)
+    sys.stdout = _Tee(sys.stdout, os.path.join(args.out, 'train.log'))
+    print('  command: ' + ' '.join(sys.argv))
     torch.manual_seed(args.seed)
     random.seed(args.seed)
     dict_path = os.path.join(args.data, 'lao_dict.txt')
