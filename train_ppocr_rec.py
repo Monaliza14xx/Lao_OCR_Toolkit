@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-Fine-tune the PP-OCRv6-tiny line recognizer for Lao in PyTorch, then export it for lao_line_ocr.py.
+Fine-tune a PP-OCRv6 line recognizer (tiny, small or medium) for Lao in PyTorch, then export
+it for lao_line_ocr.py.
 
 The recipe of iapp/OpenThai2.0-OCR-Text, for Lao: keep the pretrained backbone, give the
 last layer one output per Lao dictionary character (+ CTC blank + space), train with CTC
@@ -12,10 +13,16 @@ Input: a dataset dir made by to_paddleocr.py (train_list.txt, val_list.txt, lao_
     python train_ppocr_rec.py export --out models/lao_tiny       # re-export only
     python lao_line_ocr.py models/lao_tiny page.png
 
---init picks the starting weights: the official PP-OCRv6-tiny recognizer (default), any
-transformers checkpoint of the same model, a .pt state dict (e.g. OpenThai's
-pytorch/rec_weights.pt), or "none" for random weights. Tensors whose shape does not
-match (the output layer) start fresh.
+--size picks the model (parameters with a 158-class Lao+English output layer):
+    tiny    0.56M  LCNetV4 backbone, no sequence layer (default)
+    small   3.0M   wider LCNetV4 + 2 LightSVTR attention blocks
+    medium  15.6M  wider again, same layout as small
+All three see one output frame per 8 px of line width, so rec.onnx is read the same way.
+
+--init picks the starting weights: the official PP-OCRv6 recognizer of that size (default),
+any transformers checkpoint of the same model, a .pt state dict (e.g. OpenThai's
+pytorch/rec_weights.pt, a tiny model), or "none" for random weights. Tensors whose shape
+does not match (the output layer) start fresh.
 
 Output dir: best/ (transformers checkpoint, lowest val CER), rec.onnx, rec_dict.txt, det.onnx.
 """
@@ -40,24 +47,51 @@ from lao_line_ocr import REC_HEIGHT, load_bgr, load_chars, pad_batch, prep_line,
 from laoocr_core import label_units
 from laoocr_core.metrics import strict_cer_counts
 
-DEFAULT_INIT = 'PaddlePaddle/PP-OCRv6_tiny_rec_safetensors'
+SIZES = ('tiny', 'small', 'medium')
+OFFICIAL_INIT = {s: f'PaddlePaddle/PP-OCRv6_{s}_rec_safetensors' for s in SIZES}
 DEFAULT_DET = 'PaddlePaddle/PP-OCRv6_tiny_det_onnx'
-STRIDE = 8  # input pixels per output frame
+STRIDE = 8  # input pixels per output frame (all three sizes)
 
-# Architecture of PaddlePaddle/PP-OCRv6_tiny_rec_safetensors (config.json), for --init none / .pt
-TINY_CONFIG = {
-    'backbone_config': {
-        'model_type': 'pp_lcnet_v4', 'stem_channels': [3, 24, 48], 'stem_type': 'small',
-        'out_features': ['stage1', 'stage2', 'stage3', 'stage4'], 'out_indices': [1, 2, 3, 4],
-        'block_configs': [
+
+def _stage(c_in, c_out, flags):
+    """LCNetV4 stage 3 or 4: a block c_in -> c_out that halves the height ([2, 1] stride), then
+    blocks at c_out. flags: the last field of each block config, as in the official config.json."""
+    return [[3, c_in, c_out, [2, 1], flags[0]]] + [[3, c_out, c_out, 1, f] for f in flags[1:]]
+
+
+def _backbone(stem, stem_type, stages):
+    return {'model_type': 'pp_lcnet_v4', 'stem_channels': stem, 'stem_type': stem_type,
+            'out_features': ['stage1', 'stage2', 'stage3', 'stage4'], 'out_indices': [1, 2, 3, 4],
+            'block_configs': stages}
+
+
+# Architectures of PaddlePaddle/PP-OCRv6_{tiny,small,medium}_rec_safetensors (config.json), for
+# --init none / .pt, without the output layer (head_out_channels is set from the dictionary).
+SIZE_CONFIGS = {
+    'tiny': {
+        'backbone_config': _backbone([3, 24, 48], 'small', [
             [[3, 48, 48, 1, True]],
             [[3, 48, 48, 1, False]],
-            [[3, 48, 96, [2, 1], False], [3, 96, 96, 1, True], [3, 96, 96, 1, False]],
-            [[3, 96, 160, [2, 1], False], [3, 160, 160, 1, True], [3, 160, 160, 1, False],
-             [3, 160, 160, 1, False]],
-        ],
+            _stage(48, 96, (False, True, False)),
+            _stage(96, 160, (False, True, False, False))]),
+        'hidden_size': 80,
     },
-    'hidden_size': 80,
+    'small': {
+        'backbone_config': _backbone([3, 48, 96], 'large', [
+            [[3, 96, 96, 1, True]],
+            [[3, 96, 96, 1, False], [3, 96, 96, 1, False]],
+            _stage(96, 192, (False, True, False, True, False, True, False)),
+            _stage(192, 384, (False, True, False))]),
+        'hidden_act': 'silu', 'hidden_size': 120, 'mlp_ratio': 2.0, 'depth': 2, 'conv_kernel_size': [1, 7],
+    },
+    'medium': {
+        'backbone_config': _backbone([3, 64, 128], 'large', [
+            [[3, 128, 128, 1, True]],
+            [[3, 128, 256, 1, False], [3, 256, 256, 1, False], [3, 256, 256, 1, True]],
+            _stage(256, 512, (False, True, False, True, False, True, False)),
+            _stage(512, 768, (False, True, False))]),
+        'hidden_act': 'silu', 'hidden_size': 192, 'mlp_ratio': 4.0, 'depth': 2, 'conv_kernel_size': [1, 7],
+    },
 }
 
 
@@ -65,17 +99,39 @@ TINY_CONFIG = {
 #  Model
 # ----------------------------------------------------------------------------
 
-def build_model(num_classes, init=DEFAULT_INIT):
-    from transformers import PPOCRV6TinyRecConfig, PPOCRV6TinyRecForTextRecognition
+def model_classes(size):
+    """(config class, model class) of a size; medium uses the small model code with a wider config."""
+    if size == 'tiny':
+        from transformers import PPOCRV6TinyRecConfig, PPOCRV6TinyRecForTextRecognition
+        return PPOCRV6TinyRecConfig, PPOCRV6TinyRecForTextRecognition
+    from transformers import PPOCRV6SmallRecConfig, PPOCRV6SmallRecForTextRecognition
+    return PPOCRV6SmallRecConfig, PPOCRV6SmallRecForTextRecognition
+
+
+def output_layer(model):
+    """The last Linear layer (one output per class)."""
+    return model.head.fc2 if hasattr(model.head, 'fc2') else model.head.head
+
+
+def build_model(num_classes, init='', size='tiny'):
+    config_cls, model_cls = model_classes(size)
+    init = init or OFFICIAL_INIT[size]
     if init == 'none' or init.endswith('.pt'):
-        model = PPOCRV6TinyRecForTextRecognition(PPOCRV6TinyRecConfig(**TINY_CONFIG, head_out_channels=num_classes))
+        model = model_cls(config_cls(**SIZE_CONFIGS[size], head_out_channels=num_classes))
         if init.endswith('.pt'):
             load_matching(model, torch.load(init, map_location='cpu', weights_only=True))
     else:
-        model = PPOCRV6TinyRecForTextRecognition.from_pretrained(init)
-    fc2 = model.head.fc2
-    if fc2.out_features != num_classes:
-        model.head.fc2 = nn.Linear(fc2.in_features, num_classes)
+        cfg = config_cls.from_pretrained(init)
+        if cfg.model_type != config_cls.model_type or cfg.hidden_size != SIZE_CONFIGS[size]['hidden_size']:
+            sys.exit(f'  ERROR: --init {init} is not a PP-OCRv6-{size} recognizer; use the matching --size')
+        model = model_cls.from_pretrained(init)
+    fc = output_layer(model)
+    if fc.out_features != num_classes:
+        new = nn.Linear(fc.in_features, num_classes)
+        if hasattr(model.head, 'fc2'):
+            model.head.fc2 = new
+        else:
+            model.head.head = new
         model.config.head_out_channels = num_classes
     return model
 
@@ -89,15 +145,17 @@ def load_matching(model, state):
     own = model.state_dict()
     ok = {k: v for k, v in state.items() if k in own and own[k].shape == v.shape}
     if not ok:
-        raise ValueError('no tensor in the .pt file matches PP-OCRv6-tiny rec (wrong file?)')
+        raise ValueError('no tensor in the .pt file matches this PP-OCRv6 recognizer (wrong file or --size?)')
     model.load_state_dict(ok, strict=False)
     print(f'  init: loaded {len(ok)}/{len(own)} tensors, {len(own) - len(ok)} start fresh')
 
 
 def ctc_logits(model, x):
     """(N, 3, 48, W) -> (N, W/8, C) raw scores. Same layers as the model's forward, minus its softmax."""
-    h = model.model(x).last_hidden_state.squeeze(2)
     hd = model.head
+    if not hasattr(hd, 'fc2'):                               # small / medium: LightSVTR encoder + Linear
+        return hd.head(hd.encoder(model.model(x).last_hidden_state).last_hidden_state)
+    h = model.model(x).last_hidden_state.squeeze(2)          # tiny: conv projection + 2 Linear
     h = hd.act_fn(hd.norm1(hd.conv1(h)))
     h = hd.act_fn(hd.norm2(hd.conv2(h)))
     return hd.fc2(hd.fc1(h.transpose(1, 2)))
@@ -216,8 +274,9 @@ def cmd_train(args):
         sys.exit('  ERROR: val_list.txt is empty; run to_paddleocr.py with --val-ratio > 0')
 
     device = torch.device(args.device or ('cuda' if torch.cuda.is_available() else 'cpu'))
-    model = build_model(len(chars), args.init).to(device)
-    print(f'  model: {sum(p.numel() for p in model.parameters()):,} parameters, {len(chars)} classes, device {device}')
+    model = build_model(len(chars), args.init, args.size).to(device)
+    print(f'  model: PP-OCRv6-{args.size}, {sum(p.numel() for p in model.parameters()):,} parameters, '
+          f'{len(chars)} classes, init {args.init or OFFICIAL_INIT[args.size]}, device {device}')
     print(f'  data: {len(train_set)} train, {len(val_set)} val lines')
     if unit != 'codepoint':
         n_lab = sum(len(ids) for _, _, ids in train_set.rows)
@@ -275,11 +334,13 @@ def cmd_train(args):
 
 
 def cmd_export(args):
-    from transformers import PPOCRV6TinyRecForTextRecognition
     best = os.path.join(args.out, 'best')
     if not os.path.isdir(best):
         sys.exit(f'  ERROR: no checkpoint in {best}; train first')
-    model = ProbsModel(PPOCRV6TinyRecForTextRecognition.from_pretrained(best)).eval()
+    with open(os.path.join(best, 'config.json'), encoding='utf-8') as f:
+        model_type = json.load(f)['model_type']
+    model_cls = model_classes('tiny' if model_type == 'pp_ocrv6_tiny_rec' else 'small')[1]
+    model = ProbsModel(model_cls.from_pretrained(best)).eval()
     onnx_path = os.path.join(args.out, 'rec.onnx')
     torch.onnx.export(model, torch.zeros(1, 3, REC_HEIGHT, 320), onnx_path, input_names=['x'],
                       output_names=['probs'], dynamic_axes={'x': {0: 'n', 3: 'w'}, 'probs': {0: 'n', 1: 't'}},
@@ -312,7 +373,11 @@ def main(argv=None):
     sub = p.add_subparsers(dest='cmd', required=True)
     t = sub.add_parser('train', help='Fine-tune, keep the best val checkpoint, then export')
     t.add_argument('--data', required=True, help='Dataset dir from to_paddleocr.py')
-    t.add_argument('--init', default=DEFAULT_INIT, help=f'Starting weights (default {DEFAULT_INIT})')
+    t.add_argument('--size', default='tiny', choices=SIZES,
+                   help='PP-OCRv6 recognizer size: tiny (0.56M parameters, default), small (3.0M), medium (15.6M)')
+    t.add_argument('--init', default='',
+                   help='Starting weights: the official recognizer of --size (default, '
+                        'PaddlePaddle/PP-OCRv6_<size>_rec_safetensors), a checkpoint dir, a .pt file, or none')
     t.add_argument('--epochs', type=int, default=30)
     t.add_argument('--batch_size', type=int, default=64)
     t.add_argument('--lr', type=float, default=1e-3)
