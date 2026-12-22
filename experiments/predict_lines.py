@@ -15,8 +15,8 @@ models, PP-OCR models, Tesseract and open-weight models can all be scored by the
 the same code as lao_line_ocr.py (48 px line, greedy CTC, normalize_lao_text). The line
 images are already crops, so the detector is not used.
 --openthai: the OpenThai Thai recognizer as shipped (rec.onnx + rec_dict.txt), lines prepared
-with its "flatten" step. It writes Thai letters; --char_map (from learn_char_map.py, learned on
-dev lines only) turns them into Lao letters.
+with its "flatten" step. It writes Thai letters; --char_map thai turns them into the matching
+Lao letters with THAI_TO_LAO below (a fixed spelling table, not fitted to any model or data).
 
 Predictions go to <out>/<model name>/.
 """
@@ -33,6 +33,25 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.tif', '.tiff')
+
+# Thai letter -> Lao letter, written from the two scripts, not learned from OCR output.
+# 1. Letters both scripts have: the same letter (Unicode put most Lao letters at the Thai code point + 0x80).
+#    Exception: Thai ย -> Lao ຍ, its usual spelling match (ຢ, at ย's +0x80 slot, matches Thai อย).
+# 2. Thai-only letters (mostly for Pali/Sanskrit words): the Lao letter with the same sound and class,
+#    as Lao spells such words (e.g. Thai ภาษา -> Lao ພາສາ).
+# 3. Vowels, tone marks and digits: the same sign.
+# Thai signs with no Lao match (ฤ ฦ ๅ ็ ฺ ๎ ๏ ๚ ๛ ฿) are left as they are and count as errors.
+THAI_TO_LAO = {
+    'ก': 'ກ', 'ข': 'ຂ', 'ค': 'ຄ', 'ง': 'ງ', 'จ': 'ຈ', 'ช': 'ຊ', 'ญ': 'ຍ', 'ด': 'ດ', 'ต': 'ຕ', 'ถ': 'ຖ',
+    'ท': 'ທ', 'น': 'ນ', 'บ': 'ບ', 'ป': 'ປ', 'ผ': 'ຜ', 'ฝ': 'ຝ', 'พ': 'ພ', 'ฟ': 'ຟ', 'ม': 'ມ', 'ย': 'ຍ',
+    'ร': 'ຣ', 'ล': 'ລ', 'ว': 'ວ', 'ส': 'ສ', 'ห': 'ຫ', 'อ': 'ອ', 'ฮ': 'ຮ',
+    'ฃ': 'ຂ', 'ฅ': 'ຄ', 'ฆ': 'ຄ', 'ฉ': 'ສ', 'ซ': 'ຊ', 'ฌ': 'ຊ', 'ฎ': 'ດ', 'ฏ': 'ຕ', 'ฐ': 'ຖ', 'ฑ': 'ທ',
+    'ฒ': 'ທ', 'ณ': 'ນ', 'ธ': 'ທ', 'ภ': 'ພ', 'ศ': 'ສ', 'ษ': 'ສ', 'ฬ': 'ລ',
+    'ะ': 'ະ', 'ั': 'ັ', 'า': 'າ', 'ำ': 'ຳ', 'ิ': 'ິ', 'ี': 'ີ', 'ึ': 'ຶ', 'ื': 'ື', 'ุ': 'ຸ', 'ู': 'ູ',
+    'เ': 'ເ', 'แ': 'ແ', 'โ': 'ໂ', 'ใ': 'ໃ', 'ไ': 'ໄ', 'ๆ': 'ໆ', 'ฯ': 'ຯ',
+    '่': '່', '้': '້', '๊': '໊', '๋': '໋', '์': '໌', 'ํ': 'ໍ',
+    **{chr(0x0E50 + i): chr(0x0ED0 + i) for i in range(10)},  # ๐-๙ -> ໐-໙
+}
 
 
 def find_checkpoint(name):
@@ -128,8 +147,8 @@ def main():
     ap.add_argument('--ppocr', nargs='*', default=[], help='PP-OCR model dirs with rec.onnx + rec_dict.txt')
     ap.add_argument('--openthai', nargs='*', default=[],
                     help='OpenThai model dirs (rec.onnx + rec_dict.txt), lines prepared as its runtime does')
-    ap.add_argument('--char_map', default='', metavar='JSON',
-                    help='--openthai: {"thai letter": "lao letter"} map from learn_char_map.py; '
+    ap.add_argument('--char_map', default='', metavar='thai|JSON',
+                    help='--openthai: "thai" = the built-in THAI_TO_LAO table, or a JSON {"from": "to"} file; '
                          'predictions then go to <out>/<model>-map/')
     ap.add_argument('--out', default='preds', help='Predictions go to <out>/<model>/ (default: preds)')
     ap.add_argument('--beam_width', type=int, default=0, help='CRNN: 0 = greedy (default), N > 1 = beam search')
@@ -140,7 +159,11 @@ def main():
     args = ap.parse_args()
     if not (args.models or args.ppocr or args.openthai):
         ap.error('give --models, --ppocr and/or --openthai')
-    char_map = json.load(open(args.char_map, encoding='utf-8')) if args.char_map else None
+    char_map = None
+    if args.char_map == 'thai':
+        char_map = THAI_TO_LAO
+    elif args.char_map:
+        char_map = json.load(open(args.char_map, encoding='utf-8'))
 
     images = sorted(f for f in os.listdir(args.images) if f.lower().endswith(IMAGE_EXTS))
     if not images:
