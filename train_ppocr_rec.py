@@ -41,7 +41,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Subset
 
 from gen_data_from_text import normalize_lao_text
 from lao_line_ocr import REC_HEIGHT, load_bgr, load_chars, pad_batch, prep_line, ctc_greedy
@@ -235,11 +235,18 @@ def frames_needed(ids):
 
 @torch.no_grad()
 def evaluate(model, loader, chars, device, show=0):
+    """(CER, mean CTC loss per batch, up to `show` (GT, prediction) pairs) over the loader."""
     model.eval()
+    ctc = nn.CTCLoss(blank=0, zero_infinity=True)
     errors = total = 0
+    loss_sum, n_batches = 0.0, 0
     shown = []
-    for x, _, _, in_lens, labels in loader:
-        probs = F.softmax(ctc_logits(model, x.to(device)), dim=-1).float().cpu().numpy()
+    for x, targets, tgt_lens, in_lens, labels in loader:
+        logits = ctc_logits(model, x.to(device)).float()
+        log_probs = F.log_softmax(logits, dim=-1)
+        loss_sum += ctc(log_probs.transpose(0, 1), targets, in_lens, tgt_lens).item()
+        n_batches += 1
+        probs = log_probs.exp().cpu().numpy()
         for p, n, gt in zip(probs, in_lens.tolist(), labels):
             pred = normalize_lao_text(ctc_greedy(p[:n], chars)[0])
             e, t = strict_cer_counts(pred, gt)
@@ -247,7 +254,7 @@ def evaluate(model, loader, chars, device, show=0):
             if len(shown) < show:
                 shown.append((gt, pred))
     model.train()
-    return errors / max(total, 1), shown
+    return errors / max(total, 1), loss_sum / max(n_batches, 1), shown
 
 
 class _Tee:
@@ -312,6 +319,13 @@ def cmd_train(args):
     kw = dict(collate_fn=collate, num_workers=args.workers, pin_memory=device.type == 'cuda')
     train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True, drop_last=False, **kw)
     val_loader = DataLoader(val_set, batch_size=args.batch_size, shuffle=False, **kw)
+    # Training accuracy: the same random training lines every epoch, scored like the val set
+    n_tr = len(val_set) if args.train_eval_lines is None else min(args.train_eval_lines, len(train_set))
+    tr_eval_loader = None
+    if n_tr > 0:
+        pick = sorted(random.Random(args.seed).sample(range(len(train_set)), n_tr))
+        tr_eval_loader = DataLoader(Subset(train_set, pick), batch_size=args.batch_size, shuffle=False, **kw)
+        print(f'  train accuracy: scored on {n_tr} fixed training lines each epoch')
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     steps = args.epochs * len(train_loader)
@@ -342,12 +356,16 @@ def cmd_train(args):
             sched.step()
             loss_sum, n_batches = loss_sum + loss.item(), n_batches + 1
 
-        cer, samples = evaluate(model, val_loader, chars, device, show=3)
+        cer, val_loss, samples = evaluate(model, val_loader, chars, device, show=3)
+        train_part = ''
+        if tr_eval_loader is not None:
+            tr_cer, _, _ = evaluate(model, tr_eval_loader, chars, device)
+            train_part = f'train CER {tr_cer:.4f} (accuracy {100 * (1 - tr_cer):.1f})  '
         mark = ''
         if cer < best:
             best, mark = cer, '  * best, saved'
             model.save_pretrained(os.path.join(args.out, 'best'))
-        print(f'  epoch {epoch}/{args.epochs}  loss {loss_sum / max(n_batches, 1):.4f}  val CER {cer:.4f} '
+        print(f'  epoch {epoch}/{args.epochs}  loss {loss_sum / max(n_batches, 1):.4f}  {train_part}val loss {val_loss:.4f}  val CER {cer:.4f} '
               f'(accuracy {100 * (1 - cer):.1f})  {time.time() - t0:.0f}s{mark}')
         if too_long:
             print(f'    {too_long} lines were too long for their image width and gave no gradient')
@@ -409,6 +427,8 @@ def main(argv=None):
     t.add_argument('--weight_decay', type=float, default=1e-4)
     t.add_argument('--max_w', type=int, default=1600, help='Widest line image in pixels after scaling to 48 px high')
     t.add_argument('--workers', type=int, default=4)
+    t.add_argument('--train_eval_lines', type=int, default=None,
+                   help='Training lines scored each epoch for train accuracy (default: as many as val; 0 = off)')
     t.add_argument('--device', default='', help='cuda / cpu (default: cuda if available)')
     t.add_argument('--seed', type=int, default=42)
     t.add_argument('--label_unit', default='codepoint', choices=label_units.LABEL_UNITS,
