@@ -48,7 +48,7 @@ import unicodedata
 from functools import lru_cache
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageFilter, ImageOps
 from PIL import features as _pil_features
 
 
@@ -264,6 +264,13 @@ def render_line(text, font_path, size, sec_font_path=None, bg_color=255, fg_colo
     glyph, or a cluster that draws no ink), so the caller can try another font
     instead of saving an image that doesn't match its label.
     """
+    drawn = _draw_line(text, font_path, size, sec_font_path, bg_color, fg_color, lao_font_digits, letter_space)
+    return drawn and _crop_line(*drawn, size, bg_color)
+
+
+def _draw_line(text, font_path, size, sec_font_path=None, bg_color=255, fg_color=0,
+               lao_font_digits=False, letter_space=0.0):
+    """render_line() before cropping: (canvas, baseline, ascent, descent), or None."""
     if not text or text.isspace():
         return None
     sec_font_path = sec_font_path or font_path
@@ -304,7 +311,7 @@ def render_line(text, font_path, size, sec_font_path=None, bg_color=255, fg_colo
         if canvas is None:
             return None
 
-    return _crop_line(canvas, baseline, ascent, descent, size, bg_color)
+    return canvas, baseline, ascent, descent
 
 
 def _crop_line(canvas, baseline, ascent, descent, size, bg_color):
@@ -413,6 +420,127 @@ def _render_clusters(plan, size, canvas_h, baseline, margin, bg_color, fg_color)
     return Image.fromarray(canvas)
 
 
+# ----------------------------------------------------------------------------
+#  Number and date fields filled in with a stamp
+# ----------------------------------------------------------------------------
+
+# "ເລກທີ 026/ປປທ" and "ນະຄອນຫຼວງວຽງຈັນ, ວັນທີ 22/06/18", "... 05 JUL 2018", "... 09 ມັງກອນ 2019"
+STAMPED_FIELD = re.compile(r'^(ເລກທີ|(?:[ກ-ໝະ-ໍ ]+, ?)?ວັນທີ) ?'
+                           r'([0-9]{1,4}(?= ?/ ?[ກ-ຮໜໝ])|[0-9]{1,2}(?:/[0-9]{1,2}/[0-9]{2,4}| [A-Z]{3} [0-9]{4}| [ກ-ໝະ-ໍ]+ [0-9]{4})$)'
+                           r'(?: ?/ ?([ກ-ຮໜໝ.]+))?$')
+
+
+def _ink_columns(canvas):
+    cols = np.where((np.asarray(canvas) < 200).any(axis=0))[0]
+    return int(cols[0]), int(cols[-1]) + 1
+
+
+def _rubber_digits(value, font_path, height):
+    """Digits as a rubber stamp prints them: narrow, far apart, each a little out of line. Returns (image, baseline)."""
+    zero = _load_font(font_path, 100, False).getbbox('0', anchor='ls')
+    font = _load_font(font_path, max(8, round(100 * height / -zero[1])), False)
+    narrow, step = random.uniform(0.6, 0.9), random.uniform(0.55, 1.0 if '/' in value else 0.85) * height
+    pieces, x, last = [], height, 0
+    for ch in value:
+        if ch == ' ':
+            x += 0.5 * step
+            continue
+        wide = font.getlength(ch) * narrow
+        x += max(0, 0.55 * (last + wide) - step) if last else 0  # neighbours never touch
+        last = wide
+        glyph = Image.new('L', (3 * font.size, 3 * font.size), 255)
+        ImageDraw.Draw(glyph).text((1.5 * font.size, 2 * font.size), ch, font=font, fill=0, anchor='ms')
+        glyph = glyph.rotate(random.gauss(0, 1.5), resample=Image.BICUBIC, fillcolor=255)
+        glyph = glyph.resize((max(1, round(glyph.width * narrow)), glyph.height), Image.LANCZOS)
+        x += random.uniform(0.1, 0.6) * step if ch == '/' else 0
+        pieces.append((round(x - glyph.width / 2), round(random.gauss(0, 0.03) * height), glyph))
+        x += step * (random.uniform(1.1, 1.6) if ch == '/' else 1)
+    left = min(l for l, _, _ in pieces)
+    canvas = Image.new('L', (max(l + g.width for l, _, g in pieces) - left, 3 * font.size + round(height)), 255)
+    for l, dy, glyph in pieces:
+        layer = Image.new('L', canvas.size, 255)
+        layer.paste(glyph, (l - left, round(height / 2) + dy))
+        canvas = ImageChops.darker(canvas, layer)
+    return canvas, 2 * font.size + round(height / 2)
+
+
+def _uneven_ink(img):
+    """Stamp ink with weak and empty spots."""
+    w, h = img.size
+    cell = max(2, h // 40)
+    spots = Image.fromarray(np.random.randint(0, 256, (h // cell + 2, w // cell + 2), dtype=np.uint8))
+    side = Image.fromarray(np.random.randint(140, 256, (2, 4), dtype=np.uint8))  # one side is often weaker
+    spots, side = (np.asarray(i.resize((w, h), Image.BILINEAR), dtype=np.float32) / 255 for i in (spots, side))
+    ink = 1 - np.asarray(img, dtype=np.float32) / 255
+    return Image.fromarray((255 * (1 - ink * (spots * 1.6 + 0.35).clip(0, 1) * side)).astype(np.uint8))
+
+
+def render_stamped(text, font_path, size, sec_font_path, stamp_fonts, lao_stamp_fonts):
+    """Draw a number or date field as a form filled in with a stamp.
+
+    The words are printed, the value is stamped above a dotted or solid line. Sizes are measured on 16 fields of
+    4 real laws, in heights of a printed consonant: typed stamps are 1.5-2.1 high, rubber stamps 1.7-3.9, and their
+    lower edge is 0.1 below to 1 above the baseline.
+    Returns (printed layer, stamp layer, label), both layers black on white, or None if the text is no such field or
+    the font cannot draw it. The label has no dots and no space around "/", as in the benchmark labels.
+    """
+    field = STAMPED_FIELD.match(text)
+    if not field:
+        return None
+    head, value, tail = field.groups()
+    words = [_draw_line(t, font_path, size, sec_font_path) for t in ([head, '/' + tail] if tail else [head])]
+    if not all(words):
+        return None
+    letter = -_load_font(font_path, size, False).getbbox('ນ', anchor='ls')[1]
+
+    is_date, lao_month = tail is None, any(_is_lao(ch) for ch in value)
+    if lao_month or random.random() < (0.15 if is_date else 0.4):  # typed letters
+        height = random.uniform(1.4, 1.9 if is_date else 2.3) * letter
+        digits = random.choice([f for f in stamp_fonts if _is_bold(f)] or stamp_fonts)
+        zero = _load_font(digits, 100, False).getbbox('0', anchor='ls')
+        drawn = _draw_line(value, random.choice(lao_stamp_fonts), max(8, round(100 * height / -zero[1])), digits)
+        if not drawn:
+            return None
+        stamp, stamp_base = drawn[:2]
+        dotted = random.random() < 0.8
+    else:
+        height = random.uniform(1.6, 2.5) * letter if is_date else random.uniform(1.8, 3.9) * letter
+        stamp, stamp_base = _rubber_digits(value, random.choice(stamp_fonts), height)
+        stamp = _uneven_ink(stamp)
+        dotted = random.random() < 0.3
+    raised = (random.uniform(-0.1, 0.7) if is_date else random.uniform(0.2, 1.0)) * letter
+
+    s0, s1 = _ink_columns(stamp)
+    h0, h1 = _ink_columns(words[0][0])
+    before, after = random.uniform(0.1, 1.2) * letter, random.uniform(-0.3, 2.5) * letter
+    blank0 = h1 - h0 + round(random.uniform(0.05, 0.6) * letter)
+    blank1 = blank0 + max(round(before + s1 - s0 + after), 2 * letter)
+    up = round(max(words[0][1], raised + stamp_base)) + 2
+    down = max([w[0].height - w[1] for w in words] + [round(stamp.height - stamp_base - raised)]) + 2
+    t0, t1 = _ink_columns(words[1][0]) if tail else (0, 0)
+    tail_x = blank1 + round(random.uniform(0.0, 0.7) * letter)
+    margin = size
+    width = 2 * margin + max(tail_x + t1 - t0, blank1, blank0 + round(before) + s1 - s0)
+    printed, stamped = Image.new('L', (width, up + down), 255), Image.new('L', (width, up + down), 255)
+
+    printed.paste(words[0][0].crop((h0, 0, h1, words[0][0].height)), (margin, up - words[0][1]))
+    if tail:
+        printed.paste(words[1][0].crop((t0, 0, t1, words[1][0].height)), (margin + tail_x, up - words[1][1]))
+    draw = ImageDraw.Draw(printed)
+    if dotted:
+        dot, step, x = random.uniform(0.09, 0.17) * letter, random.uniform(0.3, 0.55) * letter, blank0
+        wide = random.choices([1, 2.2], [4, 1])[0]  # dots or short dashes
+        while x + dot * wide <= blank1:
+            box = [margin + x, up - dot, margin + x + dot * wide, up]
+            (draw.ellipse if wide == 1 else draw.rectangle)(box, fill=0)
+            x += step * (wide if wide > 1 else 1)
+    else:
+        y = up + random.uniform(0.0, 0.35) * letter
+        draw.rectangle([margin + blank0, y, margin + blank1, y + max(1, random.uniform(0.05, 0.1) * letter)], fill=0)
+    stamped.paste(stamp.crop((s0, 0, s1, stamp.height)), (margin + blank0 + round(before), round(up - raised - stamp_base)))
+    return printed, stamped, f'{head} {value}' + (f'/{tail}' if tail else '')
+
+
 # ============================================================================
 #  Augmentation Pipeline
 # ============================================================================
@@ -458,11 +586,14 @@ def random_rotation(img, max_angle=2.0):
     a long line rotated by a few degrees would otherwise become mostly empty
     space and shrink the text when the trainer rescales it to a fixed height.
     """
-    w, h = img.size
-    max_angle = min(max_angle, math.degrees(math.atan(h / max(w, 1))))
-    angle = random.uniform(-max_angle, max_angle)
-    return img.rotate(angle, resample=Image.BICUBIC, expand=True,
+    return img.rotate(_skew_angle(img.size, max_angle), resample=Image.BICUBIC, expand=True,
                       fillcolor=_background_level(img))
+
+
+def _skew_angle(size, max_angle):
+    w, h = size
+    max_angle = min(max_angle, math.degrees(math.atan(h / max(w, 1))))
+    return random.uniform(-max_angle, max_angle)
 
 
 def random_scale(img, scale_range=(0.9, 1.1)):
@@ -817,6 +948,13 @@ _AUGMENTATION_PRESETS = {
         'letter_space_prob': 0.12,
     },
 }
+_AUGMENTATION_PRESETS['real-pages-v2'] = {
+    **_AUGMENTATION_PRESETS['real-pages'],
+    '_description': 'real-pages with stamped numbers and dates, more white letters on a colour, and some smaller letters',
+    'stamped_share': 0.8,        # of the lines that are a number or date field, see STAMPED_FIELD
+    'white_share': 0.10,         # of the digital lines, so 5% of all; real-pages has 1.5%, the newspaper about 6%
+    'loose_share': 0.10,
+}
 
 
 _BASE_AUG_KEYS = ('noise_prob', 'blur_prob', 'augment_prob', 'noise_intensity',
@@ -829,7 +967,7 @@ def preset_base_params(preset_name):
     return {k: p[k] for k in _BASE_AUG_KEYS}
 
 
-def apply_preset_augmentation(img, preset_name):
+def apply_preset_augmentation(img, preset_name, stamp=None):
     """
     Apply a named augmentation preset to a PIL image.
     Runs base augment_image() first (without rotation), then the real-world
@@ -839,21 +977,25 @@ def apply_preset_augmentation(img, preset_name):
         raise ValueError(f"Unknown preset '{preset_name}'. "
                          f"Choose from: {list(_AUGMENTATION_PRESETS.keys())}")
     img = augment_image(img, rotation_max_angle=0, **preset_base_params(preset_name))
-    return apply_realworld_augmentations(img, preset_name)
+    return apply_realworld_augmentations(img, preset_name, stamp)
 
 
 def crop_to_ink(img):
     """Crop to the ink with a small random margin, as line crops from a scanned page are."""
+    return img.crop(_ink_crop_box(img))
+
+
+def _ink_crop_box(img):
     a = np.array(img.convert('L'), dtype=float)
     ink = a < np.percentile(a, 90) - 70
     rows, cols = np.where(ink.any(axis=1))[0], np.where(ink.any(axis=0))[0]
     if rows.size == 0:
-        return img
+        return 0, 0, img.width, img.height
     h = rows[-1] - rows[0] + 1
     pad = lambda lo, hi: int(round(random.uniform(lo, hi) * h))
-    return img.crop((max(0, int(cols[0]) - pad(0.1, 0.35)), max(0, int(rows[0]) - pad(0.06, 0.18)),
-                     min(img.width, int(cols[-1]) + 1 + pad(0.1, 0.35)),
-                     min(img.height, int(rows[-1]) + 1 + pad(0.06, 0.18))))
+    return (max(0, int(cols[0]) - pad(0.1, 0.35)), max(0, int(rows[0]) - pad(0.06, 0.18)),
+            min(img.width, int(cols[-1]) + 1 + pad(0.1, 0.35)),
+            min(img.height, int(rows[-1]) + 1 + pad(0.06, 0.18)))
 
 
 def _jpeg(img, lo, hi):
@@ -863,8 +1005,12 @@ def _jpeg(img, lo, hi):
     return Image.open(buf).convert('RGB')
 
 
-def add_page_look(img, looks):
+def add_page_look(img, looks, stamp=None, white_share=0.03, loose_share=0.0):
     """Give a clean black-on-white line one of three looks of real Lao pages, in colour.
+
+    stamp        a second layer of the same size, printed in red over the line (black in some black-and-white scans)
+    white_share  share of the digital lines with white letters on a colour
+    loose_share  share of the lines with empty space above and below, which makes the letters smaller at 48 px
 
     digital    textbook and newspaper PDFs: clean, dark grey ink; a few lines on a tint or white on a colour
     bw-scan    black-and-white scans, as many laws are: jagged edges, pure white paper
@@ -872,51 +1018,70 @@ def add_page_look(img, looks):
     """
     look = random.choices(list(looks), list(looks.values()))[0]
     near = lambda color, d: np.array([min(255, max(0, c + random.randint(-d, d))) for c in color], dtype=np.float32)
-    img = img.convert('L')
+    layers = [img.convert('L')] + ([stamp] if stamp is not None else [])
     if look != 'digital':
-        img = random_rotation(img, max_angle=0.7)
-    img = crop_to_ink(img)
-    w, h = img.size
+        angle = _skew_angle(img.size, 0.7)
+        layers = [l.rotate(angle, resample=Image.BICUBIC, expand=True, fillcolor=_background_level(l)) for l in layers]
+    box = _ink_crop_box(ImageChops.darker(*layers) if stamp is not None else layers[0])
+    layers = [l.crop(box) for l in layers]
+    if loose_share and random.random() < loose_share:
+        room = tuple(round(random.uniform(0, 0.5) * layers[0].height) for _ in range(2))
+        layers = [ImageOps.expand(l, (0, room[0], 0, room[1]), fill=255) for l in layers]
+    w, h = layers[0].size
     ink, paper = near((35, 31, 32), 4), near((255, 255, 255), 0)
     if look == 'digital':
-        kind = random.random()
-        if kind < 0.03:
+        shares = [white_share, 0.05, 0.02, 0.08, 0.85 - white_share]
+        if stamp is not None:  # letterheads are dark letters on white paper
+            shares[:3] = 0, 0, 0
+        kind = random.choices(['white letters', 'tint', 'colour', 'black', 'grey'], shares)[0]
+        if kind == 'white letters':
+            if loose_share and random.random() < 0.5:  # headlines on a colour are bold
+                layers = [l.filter(ImageFilter.MinFilter(3)) for l in layers]
             ink, paper = paper, near(random.choice([(238, 33, 38), (46, 171, 225), (0, 173, 239), (0, 140, 123), (245, 130, 32),
                                                     (65, 173, 73)]), 12)
-        elif kind < 0.08:
+        elif kind == 'tint':
             paper = near(random.choice([(216, 234, 210), (233, 237, 153), (199, 226, 221), (252, 232, 241), (222, 231, 202)]), 8)
-        elif kind < 0.10:
+        elif kind == 'colour':
             ink = near(random.choice([(238, 33, 38), (230, 80, 150), (0, 110, 180), (0, 130, 110)]), 12)
-        elif kind < 0.18:
+        elif kind == 'black':
             ink = near((0, 0, 0), 4)
         quality = (92, 96)
     else:
         k = random.uniform(0.6, 1.0) if look == 'bw-scan' else random.uniform(0.45, 0.8)  # scanned at 130-300 DPI
-        img = img.resize((max(1, round(w * k)), max(1, round(h * k))), Image.BOX)
-        img = img.filter(ImageFilter.GaussianBlur(random.uniform(0.3, 0.7)))
+        layers = [l.resize((max(1, round(w * k)), max(1, round(h * k))), Image.BOX) for l in layers]
+        blur = ImageFilter.GaussianBlur(random.uniform(0.3, 0.7))
+        layers = [l.filter(blur) for l in layers]
         if look == 'bw-scan':
-            a = np.asarray(img, dtype=np.float32)
+            if stamp is not None and random.random() < 0.4:  # a real black-and-white scan: the stamp is black too
+                layers = [ImageChops.darker(*layers)]
+            a = np.asarray(layers[0], dtype=np.float32)
             a = a + np.random.normal(0, 14, a.shape)
-            img = Image.fromarray(np.where(a < random.uniform(100, 165), 0, 255).astype(np.uint8))
+            layers[0] = Image.fromarray(np.where(a < random.uniform(100, 165), 0, 255).astype(np.uint8))
             ink = near((3, 3, 3), 3) if random.random() < 0.75 else near((35, 33, 33), 8)
         else:
             ink = near((random.randint(20, 95),) * 3, 4)
             if random.random() < 0.15:
                 paper = near((240, 242, 252), 3)
         quality = (90, 96) if look == 'bw-scan' else (70, 92)
-    a = 1 - np.asarray(img, dtype=np.float32)[..., None] / 255
+    if len(layers) == 2 and random.random() < 0.45:  # gold letterhead
+        ink = near((130, 115, 55), 8) + random.randint(-35, 15)
+    a, *over = [1 - np.asarray(l, dtype=np.float32)[..., None] / 255 for l in layers]
     out = paper * (1 - a) + ink * a
+    if over:
+        green = random.randint(55, 140)
+        color = np.array([random.randint(225, 255), green, min(170, green + random.randint(-5, 35))], dtype=np.float32)
+        out *= 1 - over[0] * (1 - color / 255)
     if look == 'soft-scan':
         out += np.random.normal(0, random.uniform(0, 2.5), a.shape)
     img = _jpeg(Image.fromarray(out.clip(0, 255).astype(np.uint8)), *quality)
     return img if img.size == (w, h) else img.resize((w, h), Image.BICUBIC)
 
 
-def apply_realworld_augmentations(img, preset_name):
+def apply_realworld_augmentations(img, preset_name, stamp=None):
     """Paper texture, uneven lighting, coloured ink, JPEG, scan noise, then skew."""
     p = _AUGMENTATION_PRESETS[preset_name]
     if p.get('looks'):
-        return add_page_look(img, p['looks'])
+        return add_page_look(img, p['looks'], stamp, p.get('white_share', 0.03), p.get('loose_share', 0.0))
 
     # 2. Real-world augmentations
     if p.get('paper_texture_prob', 0) > 0 and random.random() < p['paper_texture_prob']:
@@ -1268,7 +1433,7 @@ def _render_sample(text):
     """Render text with a random font and size.
 
     If a font can't render the text faithfully, other fonts are tried, then other
-    corpus lines. Returns (image, text the image shows) or (None, text).
+    corpus lines. Returns (image, stamp layer or None, text the image shows), or (None, None, text).
     """
     cfg = _CFG
     # Decided once per image; no random draw when the option is off, so old seeds give the same images.
@@ -1280,17 +1445,24 @@ def _render_sample(text):
         bold = random.random() < look['bold_share']
         same = lambda paths: [f for f in paths if _is_bold(f) == bold] or paths
         fonts, sec_fonts = same(fonts), same(sec_fonts)
+    stamped = 'stamped_share' in look and STAMPED_FIELD.match(text) and random.random() < look['stamped_share']
     gap = random.uniform(0.03, 0.14) if look.get('letter_space_prob') and random.random() < look['letter_space_prob'] else 0.0
     for attempt in range(30):
         if attempt and attempt % 10 == 0:
             text = random.choice(cfg['lines'])
         sec = random.choice(sec_fonts) if sec_fonts else None
+        if stamped and attempt < 10:
+            drawn = render_stamped(text, random.choice(fonts), random.choice(cfg['font_sizes']), sec,
+                                   cfg['sec_font_paths'], [f for f in cfg['font_paths'] if _is_bold(f)] or cfg['font_paths'])
+            if drawn:
+                return drawn
+            continue
         wide = cfg['wide_spaces'] > 0 and random.random() < cfg['wide_spaces']
         img = render_line(widen_spaces(text) if wide else text, random.choice(fonts), random.choice(cfg['font_sizes']),
                           sec_font_path=sec, lao_font_digits=own_digits, letter_space=gap)
         if img is not None:
-            return img, text
-    return None, text
+            return img, None, text
+    return None, None, text
 
 
 def _save_sample(img, text, name):
@@ -1314,14 +1486,14 @@ def generate_sample(task):
     """Generate and save one sample (CPU path). Returns its name, or None if skipped."""
     idx, text = task
     _seed_sample(idx)
-    img, text = _render_sample(text)
+    img, stamp, text = _render_sample(text)
     if img is None:
         return None
     if _CFG['preset']:
-        img = apply_preset_augmentation(img, _CFG['preset'])
+        img = apply_preset_augmentation(img, _CFG['preset'], stamp)
     else:
         img = augment_image(img, **_CFG['aug'])
-    if _CFG['office_marks'] > 0 and random.random() < _CFG['office_marks'] and _dark_on_light(img):
+    if _CFG['office_marks'] > 0 and random.random() < _CFG['office_marks'] and stamp is None and _dark_on_light(img):
         img = add_office_marks(img)
     name = f"{_CFG['prefix']}_{idx:07d}"
     _save_sample(img, text, name)
@@ -1334,12 +1506,13 @@ def generate_batch_gpu(tasks, device):
     Returns the number of samples saved.
     """
     cfg = _CFG
-    imgs, texts, names = [], [], []
+    imgs, stamps, texts, names = [], [], [], []
     for idx, text in tasks:
         _seed_sample(idx)
-        img, text = _render_sample(text)
+        img, stamp, text = _render_sample(text)
         if img is not None:
             imgs.append(img)
+            stamps.append(stamp)
             texts.append(text)
             names.append(f"{cfg['prefix']}_{idx:07d}")
 
@@ -1357,8 +1530,8 @@ def generate_batch_gpu(tasks, device):
         if p_aug > 0 and random.random() < p_aug * 0.5:
             imgs[i] = random_scale(imgs[i], scale_range=(0.93, 1.07))
         if cfg['preset']:
-            imgs[i] = apply_realworld_augmentations(imgs[i], cfg['preset'])
-        if cfg['office_marks'] > 0 and random.random() < cfg['office_marks'] and _dark_on_light(imgs[i]):
+            imgs[i] = apply_realworld_augmentations(imgs[i], cfg['preset'], stamps[i])
+        if cfg['office_marks'] > 0 and random.random() < cfg['office_marks'] and stamps[i] is None and _dark_on_light(imgs[i]):
             imgs[i] = add_office_marks(imgs[i])
 
     for img, text, name in zip(imgs, texts, names):
@@ -1448,7 +1621,7 @@ Examples:
                         help=('Augmentation preset. Overrides --noise/--blur/--augment and '
                               'enables real-world augmentations (JPEG artifacts, paper texture, '
                               'uneven illumination, colored ink). '
-                              'Choices: clean | scan-mild | scan-heavy | real-match | doc-scan | real-pages. '
+                              'Choices: clean | scan-mild | scan-heavy | real-match | doc-scan | real-pages | real-pages-v2. '
                               'real-match is calibrated from Phase 1 analysis of 50 real '
                               'Lao document lines (noise_σ=11.75, contrast=0.773).'))
 
@@ -1472,8 +1645,8 @@ Examples:
                         help='Probability multiplier for morphology erosion/dilation (default: 0.15). Set to 0 to disable.')
 
     # Font rendering
-    parser.add_argument('--font_size_min', type=int, help='Min font size (default: 28; real-pages: 42)')
-    parser.add_argument('--font_size_max', type=int, help='Max font size (default: 48; real-pages: 64)')
+    parser.add_argument('--font_size_min', type=int, help='Min font size (default: 28; real-pages and -v2: 42)')
+    parser.add_argument('--font_size_max', type=int, help='Max font size (default: 48; real-pages and -v2: 64)')
     parser.add_argument('--max_line_chars', type=int, default=200, help='Max chars per line')
 
     # Output format
