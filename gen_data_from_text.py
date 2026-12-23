@@ -541,6 +541,72 @@ def render_stamped(text, font_path, size, sec_font_path, stamp_fonts, lao_stamp_
     return printed, stamped, f'{head} {value}' + (f'/{tail}' if tail else '')
 
 
+# ----------------------------------------------------------------------------
+#  Circled numbers ①-⑳
+# ----------------------------------------------------------------------------
+
+CIRCLED = ''.join(chr(c) for c in range(0x2460, 0x2474))
+
+
+def _circled_number(number, diameter, digit_height, font_path, line):
+    """A number in a circle, black on white: a thin circle, or a full disc with a white number if line is 0."""
+    if number > 9:
+        digit_height = min(digit_height, 0.45 * diameter)
+    k = 4  # drawn 4 times larger, so that the thin line stays smooth
+    d, c = round(k * diameter), round(k * diameter) / 2 + k
+    img = Image.new('L', (d + 2 * k, d + 2 * k), 255)
+    draw = ImageDraw.Draw(img)
+    draw.ellipse([k, k, k + d, k + d], fill=255 if line else 0, outline=0, width=max(1, round(k * line)))
+    zero = _load_font(font_path, 100, False).getbbox('0', anchor='ls')
+    font = _load_font(font_path, max(8, round(100 * k * digit_height / -zero[1])), False)
+    draw.text((c, c + k * digit_height / 2), str(number), font=font, fill=0 if line else 255, anchor='ms')
+    side = round(img.width / k)
+    return img.resize((side, side), Image.LANCZOS)
+
+
+def render_circled(text, font_path, size, sec_font_path, lao_font_digits=False, letter_space=0.0, colour=True):
+    """Draw a line with ①-⑳, which few fonts have, as Lao textbooks print them.
+
+    Sizes are measured on 26 lines of 3 textbooks, in font sizes: the circle is 0.8-1.2 wide with its centre about
+    0.3 above the baseline, the number is 0.4-0.55 of the circle high, and the text starts 0.3-0.8 after it.
+    Returns (printed layer, layer with the colour discs or None), both black on white, or None if the font cannot draw
+    the text. Without colour the discs are black and in the printed layer.
+    """
+    parts = [p.strip() for p in re.split(f'([{CIRCLED}])', text) if p.strip()]
+    # The books print a long minus sign; the label has "-"
+    lines = [None if p in CIRCLED else _draw_line(re.sub(r'(?<=[0-9]) - (?=[0-9])', ' \u2212 ', p), font_path, size, sec_font_path,
+                                                  lao_font_digits=lao_font_digits, letter_space=letter_space) for p in parts]
+    first = next((l for l in lines if l), None)
+    if first is None or any(l is None and p not in CIRCLED for p, l in zip(parts, lines)):
+        return None
+    canvas, baseline, ascent, descent = first  # the same height and baseline for every part
+    diameter = random.uniform(0.8, 1.2) * size
+    digit_height = random.uniform(0.4, 0.55) * diameter
+    centre = baseline - random.uniform(0.25, 0.37) * size
+    after, between = random.uniform(0.3, 0.8) * size, random.uniform(0.6, 2.6) * size
+    disc = random.random() < 0.6
+    line = 0 if disc else max(1, random.uniform(0.025, 0.06) * diameter)
+    digit_font = sec_font_path if sec_font_path and font_covers(sec_font_path, '0123456789') else font_path
+
+    pieces, x = [], size
+    for part, drawn in zip(parts, lines):
+        if drawn is None:
+            x += between if pieces else 0
+            circle = _circled_number(CIRCLED.index(part) + 1, diameter, digit_height, digit_font, line)
+            pieces.append((True, circle, (round(x), round(centre - circle.height / 2))))
+            x += diameter + after
+        else:
+            left, right = _ink_columns(drawn[0])
+            pieces.append((False, drawn[0].crop((left, 0, right, canvas.height)), (round(x), 0)))
+            x += right - left
+    printed, discs = (Image.new('L', (round(x) + size, canvas.height), 255) for _ in range(2))
+    for is_circle, piece, place in pieces:
+        (discs if is_circle else printed).paste(piece, place)
+    if disc and colour:
+        return printed, discs
+    return _crop_line(ImageChops.darker(printed, discs), baseline, ascent, descent, size, 255), None
+
+
 # ============================================================================
 #  Augmentation Pipeline
 # ============================================================================
@@ -1021,10 +1087,11 @@ def _too_narrow(img, text, preset_name):
             and 48 * img.width // img.height // 8 < _steps_needed(text))
 
 
-def add_page_look(img, looks, stamp=None, white_share=0.03, loose_share=0.0, min_steps=0):
+def add_page_look(img, looks, stamp=None, white_share=0.03, loose_share=0.0, min_steps=0, disc=False):
     """Give a clean black-on-white line one of three looks of real Lao pages, in colour.
 
     stamp        a second layer of the same size, printed in red over the line (black in some black-and-white scans)
+    disc         the second layer is the colour disc of ①-⑳, not a stamp
     white_share  share of the digital lines with white letters on a colour
     loose_share  share of the lines with empty space above and below, which makes the letters smaller at 48 px
     min_steps    the empty space leaves the line at least this many recognizer steps (8 px each at 48 px high); 0 = no limit
@@ -1085,13 +1152,17 @@ def add_page_look(img, looks, stamp=None, white_share=0.03, loose_share=0.0, min
             if random.random() < 0.15:
                 paper = near((240, 242, 252), 3)
         quality = (90, 96) if look == 'bw-scan' else (70, 92)
-    if len(layers) == 2 and random.random() < 0.45:  # gold letterhead
+    if len(layers) == 2 and not disc and random.random() < 0.45:  # gold letterhead
         ink = near((130, 115, 55), 8) + random.randint(-35, 15)
     a, *over = [1 - np.asarray(l, dtype=np.float32)[..., None] / 255 for l in layers]
     out = paper * (1 - a) + ink * a
     if over:
-        green = random.randint(55, 140)
-        color = np.array([random.randint(225, 255), green, min(170, green + random.randint(-5, 35))], dtype=np.float32)
+        if disc:  # blue, gold and green are the colours of 3 textbooks
+            color = near(random.choice([(0, 109, 168), (218, 171, 55), (0, 138, 71), (0, 109, 168), (218, 171, 55), (0, 138, 71),
+                                        (215, 40, 45), (240, 130, 35), (120, 60, 145), (35, 31, 32)]), 15)
+        else:
+            green = random.randint(55, 140)
+            color = np.array([random.randint(225, 255), green, min(170, green + random.randint(-5, 35))], dtype=np.float32)
         out *= 1 - over[0] * (1 - color / 255)
     if look == 'soft-scan':
         out += np.random.normal(0, random.uniform(0, 2.5), a.shape)
@@ -1104,7 +1175,8 @@ def apply_realworld_augmentations(img, preset_name, stamp=None, text=''):
     p = _AUGMENTATION_PRESETS[preset_name]
     if p.get('looks'):
         return add_page_look(img, p['looks'], stamp, p.get('white_share', 0.03), p.get('loose_share', 0.0),
-                             min_steps=p.get('steps_per_char', 0) * _steps_needed(text))
+                             min_steps=p.get('steps_per_char', 0) * _steps_needed(text),
+                             disc=stamp is not None and any(c in CIRCLED for c in text))
 
     # 2. Real-world augmentations
     if p.get('paper_texture_prob', 0) > 0 and random.random() < p['paper_texture_prob']:
@@ -1456,7 +1528,7 @@ def _render_sample(text):
     """Render text with a random font and size.
 
     If a font can't render the text faithfully, other fonts are tried, then other
-    corpus lines. Returns (image, stamp layer or None, text the image shows), or (None, None, text).
+    corpus lines. Returns (image, layer with a stamp or colour discs or None, text the image shows), or (None, None, text).
     """
     cfg = _CFG
     # Decided once per image; no random draw when the option is off, so old seeds give the same images.
@@ -1479,6 +1551,12 @@ def _render_sample(text):
                                    cfg['sec_font_paths'], [f for f in cfg['font_paths'] if _is_bold(f)] or cfg['font_paths'])
             if drawn:
                 return drawn
+            continue
+        if any(c in CIRCLED for c in text):
+            drawn = render_circled(text, random.choice(fonts), random.choice(cfg['font_sizes']), sec, own_digits, gap,
+                                   colour='looks' in look)
+            if drawn and drawn[0]:
+                return *drawn, text
             continue
         wide = cfg['wide_spaces'] > 0 and random.random() < cfg['wide_spaces']
         img = render_line(widen_spaces(text) if wide else text, random.choice(fonts), random.choice(cfg['font_sizes']),
@@ -1788,7 +1866,7 @@ Examples:
     # Drop corpus lines containing characters no font can draw: their images
     # would show boxes or gaps while the label still names the character.
     all_fonts = font_paths + [f for f in sec_font_paths if f not in font_paths]
-    drawable = lambda ch: ch.isspace() or any(font_covers(f, ch) for f in all_fonts)
+    drawable = lambda ch: ch.isspace() or ch in CIRCLED or any(font_covers(f, ch) for f in all_fonts)
     bad_chars = {ch for line in set(lines) for ch in line if not drawable(ch)}
     if bad_chars:
         before = len(lines)
