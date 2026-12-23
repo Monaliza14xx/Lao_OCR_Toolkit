@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
 """Second version of the 50k and 100k training texts: more of what the models read wrong, and more document types.
 
-    python3 experiments/make_text_v2.py
+    python3 experiments/make_text_v2.py [--avoid FOLDER ...]
 
 Writes data/corpus_lao_eng/train_50k_v2.txt and train_100k_v2.txt. The old files are not changed.
 The 50k file is the first half of the 100k file. Each 50,000 lines are:
 
-  34,000  lines of the old text (laws, news, English), without lines that have a broken label or are in the benchmark
+  33,000  lines of the old text (laws, news, English), without lines that have a broken label or are in the benchmark
    3,500  unused real lines with the numbers laws print: "ມາດຕາ 25", "1. ...", dates, numbers with 0
    1,500  unused real lines with many lower vowels (ຸ ູ)
    1,000  unused real lines with many , . ;
   10,000  made-up lines, 2,500 each: textbook, ID card, invoice, bill
+   1,000  made-up lines with signs the old text never has: cm³ ກມ² CO₂ Al₂O₃ 4 × 8
 
-Names, addresses, phone and ID numbers are random, not from real people. Only characters that the old
-text already has are used. No new line shares a 30-character piece with val, test or the benchmark laws.
+Names, addresses, phone and ID numbers are random, not from real people. Except for the signs ² ³ ₂ ₃ ×,
+only characters that the old text already has are used. No new line shares a 30-character piece with val,
+test or the benchmark laws. --avoid does the same for the .gt.txt / .pred.txt labels in more folders, and
+also takes out old lines that share such a piece.
 """
 
+import argparse
 import random
 import re
 import sys
@@ -31,6 +35,8 @@ from make_size_texts import CORPUS, LONG, pieces, read  # noqa: E402
 HALF = 50_000
 REAL = {"number": 3500, "lower vowel": 1500, "symbol": 1000}
 DOCS = 2500      # lines of each document type
+SCIENCE = 1000   # lines with ² ³ ₂ ₃ ×
+NEW_SIGNS = set("²³₂₃×")
 MAX_LEN = 100
 SHORT_REPEAT = 8  # a short line such as "ໃບຮັບເງິນ" may appear this often in 50,000 lines
 
@@ -66,6 +72,11 @@ SUBJECTS = "ຄະນິດສາດ|ພາສາລາວ|ວິທະຍາສ
 TOPICS = ("ການບວກ ແລະ ການລົບ|ຕົວເລກ 0 ຫາ 100|ຮູບສາມແຈ|ຮູບສີ່ແຈ|ເລກສ່ວນຮ້ອຍ|ລະບົບສຸລິຍະ|ສັດ ແລະ ພືດ|ດິນ ນ້ຳ ແລະ ອາກາດ|ຮ່າງກາຍຂອງຄົນເຮົາ|"
           "ຊີວິດຢູ່ຊົນນະບົດ|ລະດູການໃນປະເທດລາວ|ປ່າໄມ້ ແລະ ສິ່ງແວດລ້ອມ|ແມ່ນ້ຳຂອງ|ອານາຈັກລ້ານຊ້າງ|ສຸຂະພາບ ແລະ ອະນາໄມ|ສຸພາສິດລາວ|ຄຳສັບ ແລະ ປະໂຫຍກ|"
           "ວັນນະຄະດີລາວ|ພະລັງງານ ແລະ ໄຟຟ້າ|ປະຊາກອນ ແລະ ການພັດທະນາ|ບຸນປີໃໝ່ລາວ|ການປູກຝັງ ແລະ ການລ້ຽງສັດ").split("|")
+
+GASES = {"ອົກຊີແຊນ": "O₂", "ໄນໂຕຣເຈນ": "N₂", "ໄຮໂດຣເຈນ": "H₂", "ໂອໂຊນ": "O₃", "ກາກບອນໄດອອກໄຊ": "CO₂", "ນ້ຳ": "H₂O", "ຫີນປູນ": "CaCO₃", "ຊິລິກາ": "SiO₂"}
+FORMULAS = "O₂ N₂ H₂ O₃ CO₂ H₂O CaCO₃ SiO₂ NO₂ SO₂ SO₃ NH₃ N₂O Al₂O₃ Fe₂O₃ HNO₃ H₂CO₃ Na₂CO₃ MgCl₂ CaCl₂ FeCl₃ NaNO₃".split()
+REACTIONS = ("C + O₂ = CO₂|2H₂ + O₂ = 2H₂O|N₂ + 3H₂ = 2NH₃|S + O₂ = SO₂|2SO₂ + O₂ = 2SO₃|4Al + 3O₂ = 2Al₂O₃|CaCO₃ = CaO + CO₂|2NO + O₂ = 2NO₂|"
+             "CO₂ + H₂O = H₂CO₃|Fe₂O₃ + 3CO = 2Fe + 3CO₂|2Fe + 3Cl₂ = 2FeCl₃|Mg + Cl₂ = MgCl₂").split("|")
 
 
 class Maker:
@@ -175,6 +186,30 @@ class Maker:
         ])()
         return line.translate(LAO_DIGITS) if self.r.random() < 0.15 and not re.search("[A-Za-z]", line) else line
 
+    def science(self):
+        a, b, c = self.n(2, 60), self.n(2, 60), self.n(2, 20)
+        v = self.pick([f"{self.n(2, 999)}", f"{self.n(1, 99)},{self.n(1, 9)}", f"{self.n(1, 900)}.{self.digits(3)}"])
+        sq, cu = self.pick(["ມ²", "ຊມ²", "ກມ²", "m²", "cm²", "km²"]), self.pick(["ມ³", "ຊມ³", "m³", "cm³"])
+        gas, gas2 = self.r.sample(list(GASES), 2)
+        f, g, h = self.r.sample(FORMULAS, 3)
+        _, d, prov = self.place()
+        area = [
+            lambda: f"ເນື້ອທີ່ {v} {sq}", lambda: f"ເມືອງ {d} ມີເນື້ອທີ່ {v} {self.pick(['ກມ²', 'km²'])}", lambda: f"ຄວາມໜາແໜ້ນ {self.n(3, 900)} ຄົນ/{self.pick(['ກມ²', 'km²'])}",
+            lambda: f"ຫ້ອງຮຽນກວ້າງ {a} m ຍາວ {b} m ມີເນື້ອທີ່ {a * b} m²", lambda: f"ເນື້ອທີ່ຮູບສີ່ແຈສາກ = {a} × {b} = {a * b} {self.pick(['ຊມ²', 'cm²', 'ມ²', 'm²'])}",
+            lambda: f"ດິນຕອນນີ້ມີເນື້ອທີ່ {v} {self.pick(['ມ²', 'm²'])}, ລາຄາ {self.money()} ກີບ/{self.pick(['ມ²', 'm²'])}", lambda: f"{a}² = {a} × {a} = {a * a}", lambda: f"{a}² + {b}² = {a * a + b * b}",
+        ]
+        volume = [
+            lambda: f"ບໍລິມາດ {v} {cu}", lambda: f"ບໍລິມາດ = {a} × {b} × {c} = {a * b * c} {self.pick(['ຊມ³', 'cm³'])}", lambda: f"ນ້ຳ {v} {self.pick(['ມ³', 'm³'])} ລາຄາ {self.money()} ກີບ",
+            lambda: f"ຄວາມໜາແໜ້ນ {self.n(1, 19)},{self.n(1, 9)} g/cm³", lambda: f"ໄມ້ {v} {self.pick(['ມ³', 'm³'])} ຈາກແຂວງ {prov}", lambda: f"{c}³ = {c} × {c} × {c} = {c ** 3}",
+        ]
+        chemistry = [
+            lambda: f"{gas} ({GASES[gas]})", lambda: f"{gas} ({GASES[gas]}) ແລະ {gas2} ({GASES[gas2]})", lambda: f"{gas} ມີສູດເຄມີ {GASES[gas]}", lambda: f"{self.n(1, 20)}. ສູດເຄມີຂອງ {gas} ແມ່ນ {GASES[gas]}.",
+            lambda: f"{f}, {g} ແລະ {h}", lambda: f"{f} {self.n(2, 98)}%, {g} {self.n(2, 98)}%", lambda: f"ທາດອາຍ {self.pick(['CO₂', 'NO₂', 'SO₂', 'O₂', 'N₂'])} {v} ໂຕນ ໃນປີ {self.n(1990, 2026)}",
+            lambda: f"{f} ຈຳນວນ {self.n(1, 500)} g ແລະ {g} ຈຳນວນ {self.n(1, 500)} g", lambda: self.pick(REACTIONS), lambda: f"{self.n(1, 20)}) {self.pick(REACTIONS)}",
+        ]
+        maths = [lambda: f"{a} × {c} = {a * c}", lambda: f"{self.n(1, 20)}. {a} × {c} = ... {b} × {c} = ...", lambda: f"{c} × {a} = {a} × {c}", lambda: f"({a} + {b}) × {c} = {(a + b) * c}"]
+        return self.pick(self.pick([area, volume, chemistry, chemistry, maths]))()
+
 
 def broken(l):
     """The label cannot match the image: doubled mark, loose mark, or Lao digits inside a web address or code."""
@@ -183,12 +218,22 @@ def broken(l):
 
 
 def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--avoid", nargs="*", type=Path, default=[], help="folders with benchmark labels to keep out of the text")
+    args = ap.parse_args()
     rng = random.Random(23)
     old = read(CORPUS / "train_100k.txt")
     boost = read(CORPUS / "train_boost_5k.txt")
-    known = set("".join(old[:HALF] + boost))
+    known = set("".join(old[:HALF] + boost)) | NEW_SIGNS
     held = [l for n in ("val_10k", "test_novel", "test_old_style") for l in read(CORPUS / f"{n}.txt")]
     held += [f.read_text(encoding="utf-8").strip() for d in ("real_law_ft", "test_law") for f in (ROOT / "data/colab" / d).glob("*.gt.txt")]
+    avoid = []
+    for d in args.avoid:
+        labels = sorted(d.glob("*.gt.txt")) + sorted(d.glob("*.pred.txt"))
+        assert labels, f"no labels in {d}"
+        avoid += [f.read_text(encoding="utf-8").strip() for f in labels]
+    avoid_bank = {h for l in avoid for h in pieces(l)}
+    held += avoid
     held_set, bank = set(held), {h for l in held for h in pieces(l)}
     ok = lambda l: (2 <= len(l) <= MAX_LEN and not broken(l) and set(l) <= known and not any(h in bank for h in pieces(l))
                     and (len(l) < LONG or l not in held_set))
@@ -220,7 +265,7 @@ def main():
     counts = Counter(t for l in train for t in re.findall("[\u0E80-\u0EFF]+", l))
     words = [w for w in read(CORPUS / "lao_dict.txt") if re.fullmatch("[ກ-ໝ]{3,12}", w) and counts[w] >= 5 and not broken(w)]
     make, seen = Maker(rng, words), set(old)
-    kinds = {"textbook": make.textbook, "ID card": make.id_card, "invoice": make.invoice, "bill": make.bill}
+    kinds = {"textbook": make.textbook, "ID card": make.id_card, "invoice": make.invoice, "bill": make.bill, "science signs": make.science}
 
     lines, summary, samples = [], Counter(), {k: [] for k in kinds}
     rare = {c for c, n in Counter("".join(old)).items() if n < 200}
@@ -233,7 +278,7 @@ def main():
         short = Counter()
         for kind, fn in kinds.items():
             got = []
-            while len(got) < DOCS:
+            while len(got) < (SCIENCE if fn == make.science else DOCS):
                 l = normalize_lao_text(fn()).strip()
                 if not ok(l) or (l in seen if len(l) >= LONG else short[l] >= SHORT_REPEAT):
                     continue
@@ -243,7 +288,7 @@ def main():
             new += got
             summary[kind] += len(got)
             samples[kind] += got
-        good = [l for l in half if not broken(l) and not (len(l) >= LONG and l in held_set)]
+        good = [l for l in half if not broken(l) and not (len(l) >= LONG and l in held_set) and not any(h in avoid_bank for h in pieces(l))]
         summary["old lines dropped"] += len(half) - len(good)
         rng.shuffle(good)
         good.sort(key=lambda l: not (set(l) & rare))  # keep every line that has a rare character
