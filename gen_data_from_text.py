@@ -878,6 +878,83 @@ def apply_realworld_augmentations(img, preset_name):
     return img
 
 
+def widen_spaces(text):
+    """Text to draw with wider spaces; the label keeps single spaces.
+
+    Two cases from real laws: one gap that somebody left open ("71  /ສພຊ"), and a justified line.
+    """
+    words = text.split(' ')
+    if len(words) < 2:
+        return text
+    if random.random() < 0.5:
+        return '  '.join(words)
+    gaps = [' '] * (len(words) - 1)
+    gaps[random.randrange(len(gaps))] = ' ' * random.randint(2, 3)
+    return words[0] + ''.join(g + w for g, w in zip(gaps, words[1:]))
+
+
+def _ink_over(img, mask, color):
+    """Print ink of this colour over the image where mask (0.0-1.0) is set; black text stays black."""
+    a = np.asarray(img.convert('RGB'), dtype=np.float32)
+    keep = 1 - mask[..., None] * (1 - np.array(color, dtype=np.float32) / 255)
+    return Image.fromarray((a * keep).clip(0, 255).astype(np.uint8))
+
+
+def _stamp_color():
+    # Measured on the stamps of 4 real laws: about (243, 90, 115)
+    return random.randint(225, 255), random.randint(70, 125), random.randint(95, 150)
+
+
+def add_office_marks(img):
+    """Add what a signature area leaves on a line crop, in colour. The label does not change.
+
+    Half of the images get the edge of a round red stamp, 1 in 4 a pen stroke, and 1 in 4 becomes a red, thick
+    name as stamped under a signature. Sizes and colours are measured on 4 real laws, relative to the line height:
+    stamp 7.5 lines wide, ring 0.08 thick, covering 0.11-0.23 of the crop from below.
+    """
+    w, h = img.size
+    kind = random.choices(['stamp', 'pen', 'red'], [2, 1, 1])[0]
+    if kind == 'red':
+        gray = img.convert('L')
+        if h >= 50:
+            gray = gray.filter(ImageFilter.MinFilter(3))
+        ink = 1 - np.asarray(gray, dtype=np.float32) / max(1.0, _background_level(gray))
+        return _ink_over(Image.new('RGB', img.size, 'white'), ink.clip(0, 1), _stamp_color())
+
+    k = 3  # draw larger, then shrink, for smooth edges
+    layer = Image.new('L', (w * k, h * k), 0)
+    draw = ImageDraw.Draw(layer)
+    depth = random.uniform(0.05, 0.35) * h  # how far the mark reaches into the crop
+    x = random.uniform(0, w)
+    if kind == 'stamp':
+        r = random.uniform(2.8, 4.5) * h
+        edge = random.choices(['bottom', 'top', 'left', 'right'], [7, 1, 1, 1])[0]
+        cx, cy = {'bottom': (x, h - depth + r), 'top': (x, depth - r),
+                  'left': (depth - r, random.uniform(0, h)), 'right': (w - depth + r, random.uniform(0, h))}[edge]
+        line = random.uniform(0.05, 0.1) * h
+        for radius, width in ((r, line), (r - 2.2 * line, 0.6 * line)):
+            draw.ellipse([(cx - radius) * k, (cy - radius) * k, (cx + radius) * k, (cy + radius) * k],
+                         outline=255, width=max(1, round(width * k)))
+        color = _stamp_color()
+    else:
+        width = max(1, round(random.uniform(0.06, 0.12) * h * k))
+        points = []
+        for i in range(random.randint(2, 5)):  # tall up and down strokes; only the tops reach into the crop
+            points += [(x, h * random.uniform(1.6, 2.2)), (x + random.uniform(0.3, 0.6) * h, h - depth * random.uniform(-0.3, 1))]
+            x += random.uniform(0.5, 1.0) * h
+        t = np.linspace(0, len(points) - 1, 12 * len(points))
+        ease = (1 - np.cos(np.pi * (t % 1))) / 2
+        p, i = np.array(points + points[-1:]), t.astype(int)
+        curve = p[i] + (p[i + 1] - p[i]) * np.stack([t % 1, ease], axis=1)
+        draw.line([tuple(q) for q in curve * k], fill=255, width=width, joint='curve')
+        color = random.choice([(105, 100, 180), (60, 70, 170), (40, 40, 45)])  # blue pens and a black one
+    mask = np.asarray(layer.resize((w, h), Image.LANCZOS), dtype=np.float32) / 255
+    if kind == 'stamp':  # stamp ink is uneven, with small holes
+        spots = Image.fromarray(np.random.randint(0, 256, (h // 3 + 1, w // 3 + 1), dtype=np.uint8))
+        mask = mask * (np.asarray(spots.resize((w, h), Image.BILINEAR), dtype=np.float32) / 255 * 2.4 - 0.2).clip(0, 1)
+    return _ink_over(img, mask, color)
+
+
 # ============================================================================
 #  GPU-Accelerated Augmentation Pipeline (PyTorch)
 # ============================================================================
@@ -1120,7 +1197,8 @@ def _render_sample(text):
         if attempt and attempt % 10 == 0:
             text = random.choice(cfg['lines'])
         sec = random.choice(cfg['sec_font_paths']) if cfg['sec_font_paths'] else None
-        img = render_line(text, random.choice(fonts), random.choice(cfg['font_sizes']),
+        wide = cfg['wide_spaces'] > 0 and random.random() < cfg['wide_spaces']
+        img = render_line(widen_spaces(text) if wide else text, random.choice(fonts), random.choice(cfg['font_sizes']),
                           sec_font_path=sec, lao_font_digits=own_digits)
         if img is not None:
             return img, text
@@ -1155,6 +1233,8 @@ def generate_sample(task):
         img = apply_preset_augmentation(img, _CFG['preset'])
     else:
         img = augment_image(img, **_CFG['aug'])
+    if _CFG['office_marks'] > 0 and random.random() < _CFG['office_marks']:
+        img = add_office_marks(img)
     name = f"{_CFG['prefix']}_{idx:07d}"
     _save_sample(img, text, name)
     return name
@@ -1190,6 +1270,8 @@ def generate_batch_gpu(tasks, device):
             imgs[i] = random_scale(imgs[i], scale_range=(0.93, 1.07))
         if cfg['preset']:
             imgs[i] = apply_realworld_augmentations(imgs[i], cfg['preset'])
+        if cfg['office_marks'] > 0 and random.random() < cfg['office_marks']:
+            imgs[i] = add_office_marks(imgs[i])
 
     for img, text, name in zip(imgs, texts, names):
         _save_sample(img, text, name)
@@ -1261,6 +1343,12 @@ Examples:
     parser.add_argument('--lao_font_digits', type=float, default=0.0,
                         help='Share (0.0-1.0) of the lines with 0-9 whose digits and punctuation are drawn '
                              'with the Lao font instead of --sec_font (default: 0.0)')
+    parser.add_argument('--wide_spaces', type=float, default=0.0,
+                        help='Share (0.0-1.0) of the lines drawn with wider spaces, as in "71  /ສພຊ" and in '
+                             'justified text; the label keeps single spaces (default: 0.0)')
+    parser.add_argument('--office_marks', type=float, default=0.0,
+                        help='Share (0.0-1.0) of the images with the edge of a red stamp, a pen stroke, or red '
+                             'stamp letters, in colour; the label does not change (default: 0.0)')
     parser.add_argument('--count', type=int, default=1000, help='Number of samples to generate')
     parser.add_argument('--prefix', default='synth', help='Filename prefix (default: synth)')
     parser.add_argument('--no_repeat', action='store_true',
@@ -1323,8 +1411,9 @@ Examples:
         return
 
     # Validate
-    if not 0 <= args.lao_font_digits <= 1:
-        parser.error('--lao_font_digits must be between 0 and 1')
+    for name in ('lao_font_digits', 'wide_spaces', 'office_marks'):
+        if not 0 <= getattr(args, name) <= 1:
+            parser.error(f'--{name} must be between 0 and 1')
     if not args.corpus:
         print("Error: --corpus required for generation mode")
         sys.exit(1)
@@ -1454,6 +1543,7 @@ Examples:
 
     cfg = dict(lines=lines, font_paths=font_paths, sec_font_paths=sec_font_paths,
                lao_font_digits=args.lao_font_digits, digit_font_paths=digit_font_paths,
+               wide_spaces=args.wide_spaces, office_marks=args.office_marks,
                font_sizes=font_sizes, output_dir=args.output_dir, ext=args.ext,
                to_lstmf=args.to_lstmf, prefix=args.prefix, seed=args.seed,
                preset=args.preset, aug=aug)
