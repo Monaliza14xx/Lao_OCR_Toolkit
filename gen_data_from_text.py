@@ -955,6 +955,11 @@ _AUGMENTATION_PRESETS['real-pages-v2'] = {
     'white_share': 0.10,         # of the digital lines, so 5% of all; real-pages has 1.5%, the newspaper about 6%
     'loose_share': 0.10,
 }
+_AUGMENTATION_PRESETS['real-pages-v3'] = {
+    **_AUGMENTATION_PRESETS['real-pages-v2'],
+    '_description': 'real-pages-v2 whose smaller letters always leave the line wide enough to read',
+    'steps_per_char': 1.2,       # real lines have at least about 1.2; in real-pages-v2 2% of the lines had under 1
+}
 
 
 _BASE_AUG_KEYS = ('noise_prob', 'blur_prob', 'augment_prob', 'noise_intensity',
@@ -967,7 +972,7 @@ def preset_base_params(preset_name):
     return {k: p[k] for k in _BASE_AUG_KEYS}
 
 
-def apply_preset_augmentation(img, preset_name, stamp=None):
+def apply_preset_augmentation(img, preset_name, stamp=None, text=''):
     """
     Apply a named augmentation preset to a PIL image.
     Runs base augment_image() first (without rotation), then the real-world
@@ -977,7 +982,7 @@ def apply_preset_augmentation(img, preset_name, stamp=None):
         raise ValueError(f"Unknown preset '{preset_name}'. "
                          f"Choose from: {list(_AUGMENTATION_PRESETS.keys())}")
     img = augment_image(img, rotation_max_angle=0, **preset_base_params(preset_name))
-    return apply_realworld_augmentations(img, preset_name, stamp)
+    return apply_realworld_augmentations(img, preset_name, stamp, text)
 
 
 def crop_to_ink(img):
@@ -1005,12 +1010,13 @@ def _jpeg(img, lo, hi):
     return Image.open(buf).convert('RGB')
 
 
-def add_page_look(img, looks, stamp=None, white_share=0.03, loose_share=0.0):
+def add_page_look(img, looks, stamp=None, white_share=0.03, loose_share=0.0, min_steps=0):
     """Give a clean black-on-white line one of three looks of real Lao pages, in colour.
 
     stamp        a second layer of the same size, printed in red over the line (black in some black-and-white scans)
     white_share  share of the digital lines with white letters on a colour
     loose_share  share of the lines with empty space above and below, which makes the letters smaller at 48 px
+    min_steps    the empty space leaves the line at least this many recognizer steps (8 px each at 48 px high); 0 = no limit
 
     digital    textbook and newspaper PDFs: clean, dark grey ink; a few lines on a tint or white on a colour
     bw-scan    black-and-white scans, as many laws are: jagged edges, pure white paper
@@ -1025,7 +1031,12 @@ def add_page_look(img, looks, stamp=None, white_share=0.03, loose_share=0.0):
     box = _ink_crop_box(ImageChops.darker(*layers) if stamp is not None else layers[0])
     layers = [l.crop(box) for l in layers]
     if loose_share and random.random() < loose_share:
-        room = tuple(round(random.uniform(0, 0.5) * layers[0].height) for _ in range(2))
+        w, h = layers[0].size
+        room = [random.uniform(0, 0.5) * h for _ in range(2)]
+        if min_steps and sum(room) > 0:
+            spare = max(0, 48 / 8 * w / min_steps - h)
+            room = [r * min(1, spare / sum(room)) for r in room]
+        room = [round(r) for r in room]
         layers = [ImageOps.expand(l, (0, room[0], 0, room[1]), fill=255) for l in layers]
     w, h = layers[0].size
     ink, paper = near((35, 31, 32), 4), near((255, 255, 255), 0)
@@ -1077,11 +1088,14 @@ def add_page_look(img, looks, stamp=None, white_share=0.03, loose_share=0.0):
     return img if img.size == (w, h) else img.resize((w, h), Image.BICUBIC)
 
 
-def apply_realworld_augmentations(img, preset_name, stamp=None):
+def apply_realworld_augmentations(img, preset_name, stamp=None, text=''):
     """Paper texture, uneven lighting, coloured ink, JPEG, scan noise, then skew."""
     p = _AUGMENTATION_PRESETS[preset_name]
     if p.get('looks'):
-        return add_page_look(img, p['looks'], stamp, p.get('white_share', 0.03), p.get('loose_share', 0.0))
+        # CTC needs one step per character, plus a blank between two equal ones
+        steps = len(text) + sum(a == b for a, b in zip(text, text[1:]))
+        return add_page_look(img, p['looks'], stamp, p.get('white_share', 0.03), p.get('loose_share', 0.0),
+                             min_steps=p.get('steps_per_char', 0) * steps)
 
     # 2. Real-world augmentations
     if p.get('paper_texture_prob', 0) > 0 and random.random() < p['paper_texture_prob']:
@@ -1490,7 +1504,7 @@ def generate_sample(task):
     if img is None:
         return None
     if _CFG['preset']:
-        img = apply_preset_augmentation(img, _CFG['preset'], stamp)
+        img = apply_preset_augmentation(img, _CFG['preset'], stamp, text)
     else:
         img = augment_image(img, **_CFG['aug'])
     if _CFG['office_marks'] > 0 and random.random() < _CFG['office_marks'] and stamp is None and _dark_on_light(img):
@@ -1530,7 +1544,7 @@ def generate_batch_gpu(tasks, device):
         if p_aug > 0 and random.random() < p_aug * 0.5:
             imgs[i] = random_scale(imgs[i], scale_range=(0.93, 1.07))
         if cfg['preset']:
-            imgs[i] = apply_realworld_augmentations(imgs[i], cfg['preset'], stamps[i])
+            imgs[i] = apply_realworld_augmentations(imgs[i], cfg['preset'], stamps[i], texts[i])
         if cfg['office_marks'] > 0 and random.random() < cfg['office_marks'] and stamps[i] is None and _dark_on_light(imgs[i]):
             imgs[i] = add_office_marks(imgs[i])
 
@@ -1621,7 +1635,7 @@ Examples:
                         help=('Augmentation preset. Overrides --noise/--blur/--augment and '
                               'enables real-world augmentations (JPEG artifacts, paper texture, '
                               'uneven illumination, colored ink). '
-                              'Choices: clean | scan-mild | scan-heavy | real-match | doc-scan | real-pages | real-pages-v2. '
+                              'Choices: clean | scan-mild | scan-heavy | real-match | doc-scan | real-pages | real-pages-v2 | real-pages-v3. '
                               'real-match is calibrated from Phase 1 analysis of 50 real '
                               'Lao document lines (noise_σ=11.75, contrast=0.773).'))
 
@@ -1645,8 +1659,8 @@ Examples:
                         help='Probability multiplier for morphology erosion/dilation (default: 0.15). Set to 0 to disable.')
 
     # Font rendering
-    parser.add_argument('--font_size_min', type=int, help='Min font size (default: 28; real-pages and -v2: 42)')
-    parser.add_argument('--font_size_max', type=int, help='Max font size (default: 48; real-pages and -v2: 64)')
+    parser.add_argument('--font_size_min', type=int, help='Min font size (default: 28; real-pages, -v2, -v3: 42)')
+    parser.add_argument('--font_size_max', type=int, help='Max font size (default: 48; real-pages, -v2, -v3: 64)')
     parser.add_argument('--max_line_chars', type=int, default=200, help='Max chars per line')
 
     # Output format
