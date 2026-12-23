@@ -251,13 +251,14 @@ def _script_runs(text):
 # ----------------------------------------------------------------------------
 
 def render_line(text, font_path, size, sec_font_path=None, bg_color=255, fg_color=0,
-                lao_font_digits=False):
+                lao_font_digits=False, letter_space=0.0):
     """Render one text line to a grayscale image.
 
     Lao runs use font_path; digits, Latin and punctuation use sec_font_path when
     it has the glyphs (the primary font otherwise). All runs share one baseline.
     With lao_font_digits, digits and punctuation use font_path too; a run with
-    Latin letters keeps sec_font_path.
+    Latin letters keeps sec_font_path. letter_space adds a gap (in font sizes) after
+    each letter with its marks, as newspapers do to fill a column.
 
     Returns None when this font cannot render the text faithfully (a missing
     glyph, or a cluster that draws no ink), so the caller can try another font
@@ -286,7 +287,11 @@ def render_line(text, font_path, size, sec_font_path=None, bg_color=255, fg_colo
 
     if shaped:
         fonts = [_load_font(p, size, _HAS_RAQM) for _, _, p in plan]
-        widths = [f.getlength(run) for f, (_, run, _) in zip(fonts, plan)]
+        gap = letter_space * size
+        if gap:
+            fonts, plan = zip(*[(f, (lao, c, p)) for f, (lao, run, p) in zip(fonts, plan)
+                                for c in _split_grapheme_clusters(run)])
+        widths = [f.getlength(run) + gap for f, (_, run, _) in zip(fonts, plan)]
         canvas = Image.new('L', (int(sum(widths)) + 2 * margin, canvas_h), bg_color)
         draw = ImageDraw.Draw(canvas)
         x = margin
@@ -801,6 +806,16 @@ _AUGMENTATION_PRESETS = {
         'rotation_max_angle': 0.6,
         'tight_crop': True,
     },
+    'real-pages': {
+        '_description': 'Digital pages, black-and-white scans and soft scans, as measured on 1,456 real Lao lines',
+        'noise_prob': 0.0, 'blur_prob': 0.0, 'augment_prob': 0.0,
+        'noise_intensity': 0.0, 'blur_radius': 0.0,
+        'brightness_max': 0.0, 'contrast_max': 0.0, 'morph_prob': 0.0,
+        'looks': {'digital': 50, 'bw-scan': 25, 'soft-scan': 25},  # see add_page_look()
+        'font_size': (42, 64),       # real 300-DPI crops are 65-91 px high
+        'bold_share': 0.15,
+        'letter_space_prob': 0.12,
+    },
 }
 
 
@@ -841,9 +856,67 @@ def crop_to_ink(img):
                      min(img.height, int(rows[-1]) + 1 + pad(0.06, 0.18))))
 
 
+def _jpeg(img, lo, hi):
+    import io as _io
+    buf = _io.BytesIO()
+    img.save(buf, format='JPEG', quality=random.randint(lo, hi))
+    return Image.open(buf).convert('RGB')
+
+
+def add_page_look(img, looks):
+    """Give a clean black-on-white line one of three looks of real Lao pages, in colour.
+
+    digital    textbook and newspaper PDFs: clean, dark grey ink; a few lines on a tint or white on a colour
+    bw-scan    black-and-white scans, as many laws are: jagged edges, pure white paper
+    soft-scan  grey or colour scans of office papers: soft edges, grey ink, sometimes light blue paper
+    """
+    look = random.choices(list(looks), list(looks.values()))[0]
+    near = lambda color, d: np.array([min(255, max(0, c + random.randint(-d, d))) for c in color], dtype=np.float32)
+    img = img.convert('L')
+    if look != 'digital':
+        img = random_rotation(img, max_angle=0.7)
+    img = crop_to_ink(img)
+    w, h = img.size
+    ink, paper = near((35, 31, 32), 4), near((255, 255, 255), 0)
+    if look == 'digital':
+        kind = random.random()
+        if kind < 0.03:
+            ink, paper = paper, near(random.choice([(238, 33, 38), (46, 171, 225), (0, 173, 239), (0, 140, 123), (245, 130, 32),
+                                                    (65, 173, 73)]), 12)
+        elif kind < 0.08:
+            paper = near(random.choice([(216, 234, 210), (233, 237, 153), (199, 226, 221), (252, 232, 241), (222, 231, 202)]), 8)
+        elif kind < 0.10:
+            ink = near(random.choice([(238, 33, 38), (230, 80, 150), (0, 110, 180), (0, 130, 110)]), 12)
+        elif kind < 0.18:
+            ink = near((0, 0, 0), 4)
+        quality = (92, 96)
+    else:
+        k = random.uniform(0.6, 1.0) if look == 'bw-scan' else random.uniform(0.45, 0.8)  # scanned at 130-300 DPI
+        img = img.resize((max(1, round(w * k)), max(1, round(h * k))), Image.BOX)
+        img = img.filter(ImageFilter.GaussianBlur(random.uniform(0.3, 0.7)))
+        if look == 'bw-scan':
+            a = np.asarray(img, dtype=np.float32)
+            a = a + np.random.normal(0, 14, a.shape)
+            img = Image.fromarray(np.where(a < random.uniform(100, 165), 0, 255).astype(np.uint8))
+            ink = near((3, 3, 3), 3) if random.random() < 0.75 else near((35, 33, 33), 8)
+        else:
+            ink = near((random.randint(20, 95),) * 3, 4)
+            if random.random() < 0.15:
+                paper = near((240, 242, 252), 3)
+        quality = (90, 96) if look == 'bw-scan' else (70, 92)
+    a = 1 - np.asarray(img, dtype=np.float32)[..., None] / 255
+    out = paper * (1 - a) + ink * a
+    if look == 'soft-scan':
+        out += np.random.normal(0, random.uniform(0, 2.5), a.shape)
+    img = _jpeg(Image.fromarray(out.clip(0, 255).astype(np.uint8)), *quality)
+    return img if img.size == (w, h) else img.resize((w, h), Image.BICUBIC)
+
+
 def apply_realworld_augmentations(img, preset_name):
     """Paper texture, uneven lighting, coloured ink, JPEG, scan noise, then skew."""
     p = _AUGMENTATION_PRESETS[preset_name]
+    if p.get('looks'):
+        return add_page_look(img, p['looks'])
 
     # 2. Real-world augmentations
     if p.get('paper_texture_prob', 0) > 0 and random.random() < p['paper_texture_prob']:
@@ -1182,6 +1255,15 @@ def _seed_sample(idx):
     np.random.seed(s % (2 ** 32))
 
 
+def _is_bold(path):
+    return 'bold' in os.path.basename(path).lower()
+
+
+def _dark_on_light(img):
+    """False for white letters on a colour, where stamps and pens would hide the text."""
+    return _background_level(img.convert('L')) - int(np.asarray(img.convert('L')).min()) > 60
+
+
 def _render_sample(text):
     """Render text with a random font and size.
 
@@ -1192,14 +1274,20 @@ def _render_sample(text):
     # Decided once per image; no random draw when the option is off, so old seeds give the same images.
     own_digits = (cfg['lao_font_digits'] > 0 and re.search('[0-9]', text) is not None
                   and random.random() < cfg['lao_font_digits'])
-    fonts = cfg['digit_font_paths'] if own_digits else cfg['font_paths']
+    fonts, sec_fonts = cfg['digit_font_paths'] if own_digits else cfg['font_paths'], cfg['sec_font_paths']
+    look = _AUGMENTATION_PRESETS[cfg['preset']] if cfg['preset'] else {}
+    if 'bold_share' in look:  # digits and Latin get the weight of the Lao letters
+        bold = random.random() < look['bold_share']
+        same = lambda paths: [f for f in paths if _is_bold(f) == bold] or paths
+        fonts, sec_fonts = same(fonts), same(sec_fonts)
+    gap = random.uniform(0.03, 0.14) if look.get('letter_space_prob') and random.random() < look['letter_space_prob'] else 0.0
     for attempt in range(30):
         if attempt and attempt % 10 == 0:
             text = random.choice(cfg['lines'])
-        sec = random.choice(cfg['sec_font_paths']) if cfg['sec_font_paths'] else None
+        sec = random.choice(sec_fonts) if sec_fonts else None
         wide = cfg['wide_spaces'] > 0 and random.random() < cfg['wide_spaces']
         img = render_line(widen_spaces(text) if wide else text, random.choice(fonts), random.choice(cfg['font_sizes']),
-                          sec_font_path=sec, lao_font_digits=own_digits)
+                          sec_font_path=sec, lao_font_digits=own_digits, letter_space=gap)
         if img is not None:
             return img, text
     return None, text
@@ -1233,7 +1321,7 @@ def generate_sample(task):
         img = apply_preset_augmentation(img, _CFG['preset'])
     else:
         img = augment_image(img, **_CFG['aug'])
-    if _CFG['office_marks'] > 0 and random.random() < _CFG['office_marks']:
+    if _CFG['office_marks'] > 0 and random.random() < _CFG['office_marks'] and _dark_on_light(img):
         img = add_office_marks(img)
     name = f"{_CFG['prefix']}_{idx:07d}"
     _save_sample(img, text, name)
@@ -1270,7 +1358,7 @@ def generate_batch_gpu(tasks, device):
             imgs[i] = random_scale(imgs[i], scale_range=(0.93, 1.07))
         if cfg['preset']:
             imgs[i] = apply_realworld_augmentations(imgs[i], cfg['preset'])
-        if cfg['office_marks'] > 0 and random.random() < cfg['office_marks']:
+        if cfg['office_marks'] > 0 and random.random() < cfg['office_marks'] and _dark_on_light(imgs[i]):
             imgs[i] = add_office_marks(imgs[i])
 
     for img, text, name in zip(imgs, texts, names):
@@ -1360,7 +1448,7 @@ Examples:
                         help=('Augmentation preset. Overrides --noise/--blur/--augment and '
                               'enables real-world augmentations (JPEG artifacts, paper texture, '
                               'uneven illumination, colored ink). '
-                              'Choices: clean | scan-mild | scan-heavy | real-match | doc-scan. '
+                              'Choices: clean | scan-mild | scan-heavy | real-match | doc-scan | real-pages. '
                               'real-match is calibrated from Phase 1 analysis of 50 real '
                               'Lao document lines (noise_σ=11.75, contrast=0.773).'))
 
@@ -1384,8 +1472,8 @@ Examples:
                         help='Probability multiplier for morphology erosion/dilation (default: 0.15). Set to 0 to disable.')
 
     # Font rendering
-    parser.add_argument('--font_size_min', type=int, default=28, help='Min font size (default: 28)')
-    parser.add_argument('--font_size_max', type=int, default=48, help='Max font size (default: 48)')
+    parser.add_argument('--font_size_min', type=int, help='Min font size (default: 28; real-pages: 42)')
+    parser.add_argument('--font_size_max', type=int, help='Max font size (default: 48; real-pages: 64)')
     parser.add_argument('--max_line_chars', type=int, default=200, help='Max chars per line')
 
     # Output format
@@ -1430,6 +1518,9 @@ Examples:
     print(f"  Corpus: {len(lines)} lines from {args.corpus}")
 
     # Font sizes
+    lo, hi = _AUGMENTATION_PRESETS[args.preset].get('font_size', (28, 48)) if args.preset else (28, 48)
+    args.font_size_min = args.font_size_min or lo
+    args.font_size_max = args.font_size_max or hi
     font_sizes = list(range(args.font_size_min, args.font_size_max + 1, 2))
     if not font_sizes:
         font_sizes = [36]
