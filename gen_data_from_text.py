@@ -207,6 +207,29 @@ def font_shapes_correctly(path):
         return False
 
 
+@lru_cache(maxsize=None)
+def font_has_own_digits(path):
+    """True if the font draws 0-9 as real Arabic digits.
+
+    Some Lao fonts draw ໐-໙ for the characters 0-9, and some have no 0-9 at all
+    (every digit is the same empty box). Either would not match the label.
+    """
+    if not font_covers(path, '0123456789'):
+        return False
+    f = _load_font(path, 40, False)
+
+    def shape(ch):  # the digit's ink, stretched to 32x32
+        m = f.getmask(ch)
+        return np.asarray(Image.frombytes('L', m.size, bytes(m)).resize((32, 32)), dtype=np.float32) / 255
+
+    arabic, lao = [shape(c) for c in '0123456789'], [shape(c) for c in '໐໑໒໓໔໕໖໗໘໙']
+    if any(np.array_equal(arabic[0], a) for a in arabic[1:]):
+        return False
+    # Median, because 0 and ໐ look alike in every font. Measured: 0.05 or less in
+    # the fonts that draw Lao digits for 0-9, 0.30 or more in all others.
+    return np.median([np.abs(a - l).mean() for a, l in zip(arabic, lao)]) > 0.15
+
+
 def _is_lao(ch):
     return 0x0E80 <= ord(ch) <= 0x0EFF
 
@@ -227,11 +250,14 @@ def _script_runs(text):
 #  Line rendering
 # ----------------------------------------------------------------------------
 
-def render_line(text, font_path, size, sec_font_path=None, bg_color=255, fg_color=0):
+def render_line(text, font_path, size, sec_font_path=None, bg_color=255, fg_color=0,
+                lao_font_digits=False):
     """Render one text line to a grayscale image.
 
     Lao runs use font_path; digits, Latin and punctuation use sec_font_path when
     it has the glyphs (the primary font otherwise). All runs share one baseline.
+    With lao_font_digits, digits and punctuation use font_path too; a run with
+    Latin letters keeps sec_font_path.
 
     Returns None when this font cannot render the text faithfully (a missing
     glyph, or a cluster that draws no ink), so the caller can try another font
@@ -242,7 +268,9 @@ def render_line(text, font_path, size, sec_font_path=None, bg_color=255, fg_colo
     sec_font_path = sec_font_path or font_path
     plan = []
     for lao, run in _script_runs(text):
-        path = font_path if lao else sec_font_path
+        own = lao or (lao_font_digits and not any(ch.isalpha() for ch in run)
+                      and font_covers(font_path, run))
+        path = font_path if own else sec_font_path
         if not font_covers(path, run):
             if font_covers(font_path, run):
                 path = font_path
@@ -1084,12 +1112,16 @@ def _render_sample(text):
     corpus lines. Returns (image, text the image shows) or (None, text).
     """
     cfg = _CFG
+    # Decided once per image; no random draw when the option is off, so old seeds give the same images.
+    own_digits = (cfg['lao_font_digits'] > 0 and re.search('[0-9]', text) is not None
+                  and random.random() < cfg['lao_font_digits'])
+    fonts = cfg['digit_font_paths'] if own_digits else cfg['font_paths']
     for attempt in range(30):
         if attempt and attempt % 10 == 0:
             text = random.choice(cfg['lines'])
         sec = random.choice(cfg['sec_font_paths']) if cfg['sec_font_paths'] else None
-        img = render_line(text, random.choice(cfg['font_paths']),
-                          random.choice(cfg['font_sizes']), sec_font_path=sec)
+        img = render_line(text, random.choice(fonts), random.choice(cfg['font_sizes']),
+                          sec_font_path=sec, lao_font_digits=own_digits)
         if img is not None:
             return img, text
     return None, text
@@ -1226,6 +1258,9 @@ Examples:
     parser.add_argument('--font', nargs='+', default=[], help='Primary Lao font file(s) (.ttf/.otf)')
     parser.add_argument('--sec_font', nargs='+', default=[],
                         help='Secondary font file(s) for numbers/symbols (.ttf/.otf). Defaults to TimesNewRoman.ttf if available.')
+    parser.add_argument('--lao_font_digits', type=float, default=0.0,
+                        help='Share (0.0-1.0) of the lines with 0-9 whose digits and punctuation are drawn '
+                             'with the Lao font instead of --sec_font (default: 0.0)')
     parser.add_argument('--count', type=int, default=1000, help='Number of samples to generate')
     parser.add_argument('--prefix', default='synth', help='Filename prefix (default: synth)')
     parser.add_argument('--no_repeat', action='store_true',
@@ -1288,6 +1323,8 @@ Examples:
         return
 
     # Validate
+    if not 0 <= args.lao_font_digits <= 1:
+        parser.error('--lao_font_digits must be between 0 and 1')
     if not args.corpus:
         print("Error: --corpus required for generation mode")
         sys.exit(1)
@@ -1352,6 +1389,15 @@ Examples:
             sec_font_paths = font_paths
     print(f"  Secondary Fonts: {len(sec_font_paths)} font(s) for numbers/symbols")
 
+    digit_font_paths = [f for f in font_paths if font_has_own_digits(f)] if args.lao_font_digits else []
+    if args.lao_font_digits:
+        skipped = [os.path.basename(f) for f in font_paths if f not in digit_font_paths]
+        print(f"  Lao-font digits: {args.lao_font_digits:.0%} of the lines with 0-9, {len(digit_font_paths)} font(s)"
+              + (f"; not used, no usable 0-9: {', '.join(skipped)}" if skipped else ""))
+        if not digit_font_paths:
+            print("Error: --lao_font_digits needs a Lao font with its own 0-9.")
+            sys.exit(1)
+
     # How each primary font will be rendered
     for fp in font_paths:
         mode = ('HarfBuzz shaping' if font_shapes_correctly(fp)
@@ -1407,6 +1453,7 @@ Examples:
                    morph_prob=args.morph_prob)
 
     cfg = dict(lines=lines, font_paths=font_paths, sec_font_paths=sec_font_paths,
+               lao_font_digits=args.lao_font_digits, digit_font_paths=digit_font_paths,
                font_sizes=font_sizes, output_dir=args.output_dir, ext=args.ext,
                to_lstmf=args.to_lstmf, prefix=args.prefix, seed=args.seed,
                preset=args.preset, aug=aug)
