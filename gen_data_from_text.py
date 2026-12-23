@@ -957,7 +957,7 @@ _AUGMENTATION_PRESETS['real-pages-v2'] = {
 }
 _AUGMENTATION_PRESETS['real-pages-v3'] = {
     **_AUGMENTATION_PRESETS['real-pages-v2'],
-    '_description': 'real-pages-v2 whose smaller letters always leave the line wide enough to read',
+    '_description': 'real-pages-v2 without lines too narrow to read',
     'steps_per_char': 1.2,       # real lines have at least about 1.2; in real-pages-v2 2% of the lines had under 1
 }
 
@@ -1008,6 +1008,17 @@ def _jpeg(img, lo, hi):
     buf = _io.BytesIO()
     img.save(buf, format='JPEG', quality=random.randint(lo, hi))
     return Image.open(buf).convert('RGB')
+
+
+def _steps_needed(text):
+    """Fewest CTC steps that can spell text: one per character, plus a blank between two equal ones."""
+    return len(text) + sum(a == b for a, b in zip(text, text[1:]))
+
+
+def _too_narrow(img, text, preset_name):
+    """True if a recognizer (48 px high, one step per 8 px) has too few steps for text; only for presets with steps_per_char."""
+    return ('steps_per_char' in _AUGMENTATION_PRESETS.get(preset_name, {})
+            and 48 * img.width // img.height // 8 < _steps_needed(text))
 
 
 def add_page_look(img, looks, stamp=None, white_share=0.03, loose_share=0.0, min_steps=0):
@@ -1092,10 +1103,8 @@ def apply_realworld_augmentations(img, preset_name, stamp=None, text=''):
     """Paper texture, uneven lighting, coloured ink, JPEG, scan noise, then skew."""
     p = _AUGMENTATION_PRESETS[preset_name]
     if p.get('looks'):
-        # CTC needs one step per character, plus a blank between two equal ones
-        steps = len(text) + sum(a == b for a, b in zip(text, text[1:]))
         return add_page_look(img, p['looks'], stamp, p.get('white_share', 0.03), p.get('loose_share', 0.0),
-                             min_steps=p.get('steps_per_char', 0) * steps)
+                             min_steps=p.get('steps_per_char', 0) * _steps_needed(text))
 
     # 2. Real-world augmentations
     if p.get('paper_texture_prob', 0) > 0 and random.random() < p['paper_texture_prob']:
@@ -1509,6 +1518,8 @@ def generate_sample(task):
         img = augment_image(img, **_CFG['aug'])
     if _CFG['office_marks'] > 0 and random.random() < _CFG['office_marks'] and stamp is None and _dark_on_light(img):
         img = add_office_marks(img)
+    if _too_narrow(img, text, _CFG['preset']):
+        return None
     name = f"{_CFG['prefix']}_{idx:07d}"
     _save_sample(img, text, name)
     return name
@@ -1548,9 +1559,10 @@ def generate_batch_gpu(tasks, device):
         if cfg['office_marks'] > 0 and random.random() < cfg['office_marks'] and stamps[i] is None and _dark_on_light(imgs[i]):
             imgs[i] = add_office_marks(imgs[i])
 
-    for img, text, name in zip(imgs, texts, names):
+    keep = [s for s in zip(imgs, texts, names) if not _too_narrow(s[0], s[1], cfg['preset'])]
+    for img, text, name in keep:
         _save_sample(img, text, name)
-    return len(imgs)
+    return len(keep)
 
 
 # ============================================================================
@@ -1867,7 +1879,7 @@ Examples:
     elapsed = time.time() - t0
     print(f"\n  ✓ Generated {done} samples in {elapsed:.1f}s ({done/max(elapsed,0.01):.0f}/sec)")
     if done < args.count:
-        print(f"  ⚠ Skipped {args.count - done} samples that no font could render faithfully")
+        print(f"  ⚠ Skipped {args.count - done} samples that no font could render faithfully or that were too narrow to read")
     print(f"  Output: {args.output_dir}")
 
     # Count files
