@@ -24,11 +24,15 @@ any transformers checkpoint of the same model, a .pt state dict (e.g. OpenThai's
 pytorch/rec_weights.pt, a tiny model), or "none" for random weights. Tensors whose shape
 does not match (the output layer) start fresh.
 
+--kernel 5 (with --init none) trains 5x5 instead of 3x3 depthwise convs in every backbone block;
+the stem stays 3x3. The size is saved in best/config.json, so export and reading need no flag.
+
 Output dir: best/ (transformers checkpoint, lowest val CER), rec.onnx, rec_dict.txt, det.onnx,
 train_args.json and train.log (everything the train command prints, written as it goes).
 """
 
 import argparse
+import copy
 import json
 import math
 import os
@@ -114,11 +118,22 @@ def output_layer(model):
     return model.head.fc2 if hasattr(model.head, 'fc2') else model.head.head
 
 
-def build_model(num_classes, init='', size='tiny'):
+def size_config(size, kernel=3):
+    """SIZE_CONFIGS[size] with kernel x kernel depthwise convs in every backbone block (not the stem)."""
+    cfg = copy.deepcopy(SIZE_CONFIGS[size])
+    for stage in cfg['backbone_config']['block_configs']:
+        for block in stage:
+            block[0] = kernel
+    return cfg
+
+
+def build_model(num_classes, init='', size='tiny', kernel=3):
     config_cls, model_cls = model_classes(size)
     init = init or OFFICIAL_INIT[size]
+    if kernel != 3 and init != 'none':
+        sys.exit(f'  ERROR: --kernel {kernel} needs --init none; pretrained weights keep their own kernel size')
     if init == 'none' or init.endswith('.pt'):
-        model = model_cls(config_cls(**SIZE_CONFIGS[size], head_out_channels=num_classes))
+        model = model_cls(config_cls(**size_config(size, kernel), head_out_channels=num_classes))
         if init.endswith('.pt'):
             load_matching(model, torch.load(init, map_location='cpu', weights_only=True))
     else:
@@ -306,9 +321,10 @@ def cmd_train(args):
         sys.exit('  ERROR: val_list.txt is empty; run to_paddleocr.py with --val-ratio > 0')
 
     device = torch.device(args.device or ('cuda' if torch.cuda.is_available() else 'cpu'))
-    model = build_model(len(chars), args.init, args.size).to(device)
+    model = build_model(len(chars), args.init, args.size, args.kernel).to(device)
+    kernel = model.config.backbone_config.block_configs[0][0][0]
     print(f'  model: PP-OCRv6-{args.size}, {sum(p.numel() for p in model.parameters()):,} parameters, '
-          f'{len(chars)} classes, init {args.init or OFFICIAL_INIT[args.size]}, device {device}')
+          f'{len(chars)} classes, {kernel}x{kernel} kernels, init {args.init or OFFICIAL_INIT[args.size]}, device {device}')
     print(f'  data: {len(train_set)} train, {len(val_set)} val lines')
     if unit != 'codepoint':
         n_lab = sum(len(ids) for _, _, ids in train_set.rows)
@@ -421,6 +437,8 @@ def main(argv=None):
     t.add_argument('--init', default='',
                    help='Starting weights: the official recognizer of --size (default, '
                         'PaddlePaddle/PP-OCRv6_<size>_rec_safetensors), a checkpoint dir, a .pt file, or none')
+    t.add_argument('--kernel', type=int, default=3, choices=(3, 5, 7),
+                   help='Depthwise kernel size in the backbone blocks (default 3, as PP-OCRv6); 5 and 7 need --init none')
     t.add_argument('--epochs', type=int, default=30)
     t.add_argument('--batch_size', type=int, default=64)
     t.add_argument('--lr', type=float, default=1e-3)
