@@ -420,6 +420,29 @@ def _render_clusters(plan, size, canvas_h, baseline, margin, bg_color, fg_color)
     return Image.fromarray(canvas)
 
 
+def _thicker(img, share, letter=None):
+    """Thicken black letters on white until the strokes are this share of the height of a letter (measured if None).
+
+    Regular letters have about 0.15, the thick headlines of a Lao newspaper 0.20-0.24. Thicker letters stay as they are.
+    """
+    import cv2  # only needed from real-pages-v5 on
+    ink = 255 - np.asarray(img.convert('L'))
+    letters = (ink > 127).astype(np.uint8)
+    if not letters.any():
+        return img
+    if letter is None:
+        rows = np.flatnonzero(letters.any(axis=1))
+        high = cv2.connectedComponentsWithStats(letters)[2][1:, cv2.CC_STAT_HEIGHT]
+        letter = np.median(high[high > 0.25 * (rows[-1] - rows[0] + 1)])
+    inside = cv2.distanceTransform(letters, cv2.DIST_L2, 5)
+    middle = inside[(inside > 1) & (inside >= cv2.dilate(inside, np.ones((3, 3), np.uint8)))]
+    grow = (share * letter - 2 * np.median(middle)) / (1 - share) if len(middle) else 0  # the letter gets higher too
+    if not grow > 0:
+        return img
+    outside = cv2.distanceTransform(1 - letters, cv2.DIST_L2, 5)
+    return Image.fromarray(255 - np.maximum(ink, 255 * (1 + grow / 2 - outside).clip(0, 1)).astype(np.uint8))
+
+
 # ----------------------------------------------------------------------------
 #  Number and date fields filled in with a stamp
 # ----------------------------------------------------------------------------
@@ -435,23 +458,28 @@ def _ink_columns(canvas):
     return int(cols[0]), int(cols[-1]) + 1
 
 
-def _rubber_digits(value, font_path, height, wide=False):
+def _rubber_digits(value, font_path, height, wide=False, close=False):
     """Digits as a rubber stamp prints them, each a little out of line. Returns (image, baseline).
 
     Most stamps have narrow digits, far apart. The wide ones have a 0 as wide as it is high, like the letter O,
-    and the digits can touch.
+    and the digits can touch. close is for dates like 05 JUL 2018: narrow letters that nearly touch in the month and
+    in the year, with the two digits of the day further apart.
     """
     zero = _load_font(font_path, 100, False).getbbox('0', anchor='ls')
     font = _load_font(font_path, max(8, round(100 * height / -zero[1])), False)
     if wide:
         stretch, step, space = random.uniform(1.2, 1.7), 0, random.uniform(0.42, 0.62)
+    elif close:
+        stretch, step, space = random.uniform(0.45, 0.62), 0, random.uniform(0.48, 0.56)
     else:
         stretch, step, space = random.uniform(0.6, 0.9), random.uniform(0.55, 1.0 if '/' in value else 0.85) * height, 0.55
     pieces, x, last = [], height, 0
-    for ch in value:
+    for i, ch in enumerate(value):
         if ch == ' ':
-            x += 0.5 * step
+            x += random.uniform(0.15, 0.6) * height if close else 0.5 * step
             continue
+        if close and i == 1:
+            x += random.uniform(0.1, 0.4) * height
         width = font.getlength(ch) * stretch
         x += max(0, space * (last + width) - step) if last else 0  # narrow digits never touch
         last = width
@@ -482,13 +510,16 @@ def _uneven_ink(img):
     return Image.fromarray((255 * (1 - ink * (spots * 1.6 + 0.35).clip(0, 1) * side)).astype(np.uint8))
 
 
-def render_stamped(text, font_path, size, sec_font_path, stamp_fonts, lao_stamp_fonts, wide_share=0.0):
+def render_stamped(text, font_path, size, sec_font_path, stamp_fonts, lao_stamp_fonts, wide_share=0.0,
+                   form_share=0.0, month_share=0.0):
     """Draw a number or date field as a form filled in with a stamp.
 
     The words are printed, the value is stamped above a dotted or solid line. Sizes are measured on 16 fields of
     4 real laws, in heights of a printed consonant: typed stamps are 1.5-2.1 high, rubber stamps 1.7-3.9, and their
     lower edge is 0.1 below to 1 above the baseline. wide_share of the rubber-stamped numbers have wide, round digits,
-    often above long dashes.
+    often above long dashes. form_share of the dates like 22/06/18 are on a form that has its own two slashes between
+    the dots, mostly in thick, smudged letters. month_share of the dates like 05 JUL 2018 have close letters, and some
+    of them are high above the line.
     Returns (printed layer, stamp layer, label), both layers black on white, or None if the text is no such field or
     the font cannot draw it. The label has no dots and no space around "/", as in the benchmark labels.
     """
@@ -502,7 +533,12 @@ def render_stamped(text, font_path, size, sec_font_path, stamp_fonts, lao_stamp_
     letter = -_load_font(font_path, size, False).getbbox('ນ', anchor='ls')[1]
 
     is_date, lao_month, wide = tail is None, any(_is_lao(ch) for ch in value), False
-    if lao_month or random.random() < (0.15 if is_date else 0.4):  # typed letters
+    form = form_share and re.fullmatch('[0-9]{2}/[0-9]{2}/[0-9]{2}', value) and random.random() < form_share
+    close = month_share and re.search('[A-Z]', value) and random.random() < month_share
+    if form_share and random.random() < (0.8 if form else 0.1):
+        share = random.uniform(0.19, 0.25)
+        words = [(_thicker(w[0], share, letter), *w[1:]) for w in words]
+    if not (form or close) and (lao_month or random.random() < (0.15 if is_date else 0.4)):  # typed letters
         height = random.uniform(1.4, 1.9 if is_date else 2.3) * letter
         digits = random.choice([f for f in stamp_fonts if _is_bold(f)] or stamp_fonts)
         zero = _load_font(digits, 100, False).getbbox('0', anchor='ls')
@@ -513,17 +549,21 @@ def render_stamped(text, font_path, size, sec_font_path, stamp_fonts, lao_stamp_
         dotted = random.random() < 0.8
     else:
         wide = wide_share > 0 and not is_date and random.random() < wide_share
-        if wide:  # these stamps have plain letters without serifs
+        if wide or close:  # these stamps have plain letters without serifs
             stamp_fonts = [f for f in stamp_fonts if re.search('Arimo|Carlito', os.path.basename(f))] or stamp_fonts
         height = random.uniform(1.6, 2.5) * letter if is_date or wide else random.uniform(1.8, 3.9) * letter
-        stamp, stamp_base = _rubber_digits(value, random.choice(stamp_fonts), height, wide)
+        stamp, stamp_base = _rubber_digits(value, random.choice(stamp_fonts), height, wide, close)
         stamp = _uneven_ink(stamp)
-        dotted = random.random() < (0.9 if wide else 0.3)
+        dotted = form or random.random() < (0.9 if wide else 0.6 if close else 0.3)
     raised = (random.uniform(-0.1, 0.7) if is_date or wide else random.uniform(0.2, 1.0)) * letter
+    if close:
+        raised = (random.uniform(0.7, 2.2) if random.random() < 0.35 else random.uniform(-0.4, 0.7)) * letter
 
     s0, s1 = _ink_columns(stamp)
     h0, h1 = _ink_columns(words[0][0])
     before, after = random.uniform(0.1, 1.2) * letter, random.uniform(-0.3, 2.5) * letter
+    if form:
+        before = random.uniform(0.5, 3) * letter
     blank0 = h1 - h0 + round(random.uniform(0.05, 0.6) * letter)
     blank1 = blank0 + max(round(before + s1 - s0 + after), 2 * letter)
     up = round(max(words[0][1], raised + stamp_base)) + 2
@@ -538,16 +578,26 @@ def render_stamped(text, font_path, size, sec_font_path, stamp_fonts, lao_stamp_
     if tail:
         printed.paste(words[1][0].crop((t0, 0, t1, words[1][0].height)), (margin + tail_x, up - words[1][1]))
     draw = ImageDraw.Draw(printed)
+    slashes = []
+    if form:  # printed near the stamped slashes, which are at about 0.28 and 0.72 of the stamp
+        shift, thick = random.uniform(-0.5, 0.5) * letter, random.uniform(0.12, 0.2) * letter
+        slashes = [blank0 + round(before) + (s1 - s0) * part + shift + random.uniform(-0.15, 0.15) * letter for part in (0.28, 0.72)]
+        for x in slashes:
+            draw.line([margin + x - 0.15 * letter, up + 0.15 * letter, margin + x + 0.15 * letter, up - 0.7 * letter],
+                      fill=0, width=max(1, round(thick)))
     if dotted:
         dot, step, x = random.uniform(0.09, 0.17) * letter, random.uniform(0.3, 0.55) * letter, blank0
         long = random.choices([1, 2.2], [4, 1])[0]  # dots or short dashes
         step *= long
+        if form:  # dots that nearly touch
+            step = dot * long * random.uniform(1.1, 1.6)
         if wide and random.random() < 0.7:  # long dashes
             long = random.uniform(3, 5)
             step = dot * long + random.uniform(0.12, 0.3) * letter
         while x + dot * long <= blank1:
             box = [margin + x, up - dot, margin + x + dot * long, up]
-            (draw.ellipse if long == 1 else draw.rectangle)(box, fill=0)
+            if not any(abs(x + dot * long / 2 - s) < 0.3 * letter for s in slashes):
+                (draw.ellipse if long == 1 else draw.rectangle)(box, fill=0)
             x += step
     else:
         y = up + random.uniform(0.0, 0.35) * letter
@@ -557,35 +607,38 @@ def render_stamped(text, font_path, size, sec_font_path, stamp_fonts, lao_stamp_
 
 
 # ----------------------------------------------------------------------------
-#  Circled numbers ①-⑳
+#  Circled numbers ①-⑳ and Lao letters in circles
 # ----------------------------------------------------------------------------
 
 CIRCLED = ''.join(chr(c) for c in range(0x2460, 0x2474))
+# Maths books count with ກ, ຂ, ຄ ... in circles too. Unicode has no such signs, so the label is the plain letter.
+CIRCLES_TO_LETTERS = str.maketrans(CIRCLED, 'ກຂຄງຈສຊຍດຕຖທນບປຜຝພຟມ')
 
 
-def _circled_number(number, diameter, digit_height, font_path, line):
-    """A number in a circle, black on white: a thin circle, or a full disc with a white number if line is 0."""
-    if number > 9:
+def _circled(sign, diameter, digit_height, font_path, line):
+    """A number or letter in a circle, black on white: a thin circle, or a full disc with a white sign if line is 0."""
+    if len(sign) > 1:
         digit_height = min(digit_height, 0.45 * diameter)
     k = 4  # drawn 4 times larger, so that the thin line stays smooth
     d, c = round(k * diameter), round(k * diameter) / 2 + k
     img = Image.new('L', (d + 2 * k, d + 2 * k), 255)
     draw = ImageDraw.Draw(img)
     draw.ellipse([k, k, k + d, k + d], fill=255 if line else 0, outline=0, width=max(1, round(k * line)))
-    zero = _load_font(font_path, 100, False).getbbox('0', anchor='ls')
+    zero = _load_font(font_path, 100, False).getbbox('0' if sign.isdigit() else 'ນ', anchor='ls')
     font = _load_font(font_path, max(8, round(100 * k * digit_height / -zero[1])), False)
-    draw.text((c, c + k * digit_height / 2), str(number), font=font, fill=0 if line else 255, anchor='ms')
+    draw.text((c, c + k * digit_height / 2), sign, font=font, fill=0 if line else 255, anchor='ms')
     side = round(img.width / k)
     return img.resize((side, side), Image.LANCZOS)
 
 
-def render_circled(text, font_path, size, sec_font_path, lao_font_digits=False, letter_space=0.0, colour=True):
+def render_circled(text, font_path, size, sec_font_path, lao_font_digits=False, letter_space=0.0, colour=True, letters=False):
     """Draw a line with ①-⑳, which few fonts have, as Lao textbooks print them.
 
     Sizes are measured on 26 lines of 3 textbooks, in font sizes: the circle is 0.8-1.2 wide with its centre about
     0.3 above the baseline, the number is 0.4-0.55 of the circle high, and the text starts 0.3-0.8 after it.
     Returns (printed layer, layer with the colour discs or None), both black on white, or None if the font cannot draw
-    the text. Without colour the discs are black and in the printed layer.
+    the text. Without colour the discs are black and in the printed layer. letters draws ກ for ①, ຂ for ② and so on,
+    mostly in thin circles of 0.65-1.0, as in 4 lines of a maths book.
     """
     parts = [p.strip() for p in re.split(f'([{CIRCLED}])', text) if p.strip()]
     # The books print a long minus sign; the label has "-"
@@ -595,11 +648,11 @@ def render_circled(text, font_path, size, sec_font_path, lao_font_digits=False, 
     if first is None or any(l is None and p not in CIRCLED for p, l in zip(parts, lines)):
         return None
     canvas, baseline, ascent, descent = first  # the same height and baseline for every part
-    diameter = random.uniform(0.8, 1.2) * size
+    diameter = (random.uniform(0.65, 1.0) if letters else random.uniform(0.8, 1.2)) * size
     digit_height = random.uniform(0.4, 0.55) * diameter
     centre = baseline - random.uniform(0.25, 0.37) * size
     after, between = random.uniform(0.3, 0.8) * size, random.uniform(0.6, 2.6) * size
-    disc = random.random() < 0.6
+    disc = random.random() < (0.2 if letters else 0.6)
     line = 0 if disc else max(1, random.uniform(0.025, 0.06) * diameter)
     digit_font = sec_font_path if sec_font_path and font_covers(sec_font_path, '0123456789') else font_path
 
@@ -607,7 +660,8 @@ def render_circled(text, font_path, size, sec_font_path, lao_font_digits=False, 
     for part, drawn in zip(parts, lines):
         if drawn is None:
             x += between if pieces else 0
-            circle = _circled_number(CIRCLED.index(part) + 1, diameter, digit_height, digit_font, line)
+            sign = part.translate(CIRCLES_TO_LETTERS) if letters else str(CIRCLED.index(part) + 1)
+            circle = _circled(sign, diameter, digit_height, font_path if letters else digit_font, line)
             pieces.append((True, circle, (round(x), round(centre - circle.height / 2))))
             x += diameter + after
         else:
@@ -1056,6 +1110,14 @@ _AUGMENTATION_PRESETS['real-pages-v4'] = {
     'italic_share': 0.04,        # 6 of 500 newspaper lines are italic; more here, so that every letter is seen often
     'headline_share': 0.05,      # of the digital lines; 6 of 500 newspaper lines
 }
+_AUGMENTATION_PRESETS['real-pages-v5'] = {
+    **_AUGMENTATION_PRESETS['real-pages-v4'],
+    '_description': 'real-pages-v4 with very thick letters, date forms with printed slashes, close month stamps, and Lao letters in circles',
+    'thick_share': 0.12,         # of the digital lines; 15% of 500 newspaper and 5% of 500 textbook lines
+    'date_form_share': 0.4,      # of the stamped dates like 22/06/18; 9 of 26 real ones
+    'month_stamp_share': 0.8,    # of the stamped dates like 05 JUL 2018
+    'circled_letter_share': 0.35,  # of the lines with ①-⑳, drawn and labelled with ກ, ຂ, ຄ ... instead
+}
 
 
 _BASE_AUG_KEYS = ('noise_prob', 'blur_prob', 'augment_prob', 'noise_intensity',
@@ -1118,7 +1180,7 @@ def _too_narrow(img, text, preset_name):
 
 
 def add_page_look(img, looks, stamp=None, white_share=0.03, loose_share=0.0, min_steps=0, disc=False,
-                  italic_share=0.0, headline_share=0.0):
+                  italic_share=0.0, headline_share=0.0, thick_share=0.0):
     """Give a clean black-on-white line one of three looks of real Lao pages, in colour.
 
     stamp        a second layer of the same size, printed in red over the line (black in some black-and-white scans)
@@ -1126,7 +1188,8 @@ def add_page_look(img, looks, stamp=None, white_share=0.03, loose_share=0.0, min
     white_share  share of the digital lines with white letters on a colour
     loose_share  share of the lines with empty space above and below, which makes the letters smaller at 48 px
     italic_share    share of the lines, without stamp or disc, whose letters lean 12-20 degrees to the right
-    headline_share  share of the digital lines with very thick letters in a colour on white
+    headline_share  share of the digital lines with thick letters in a colour on white
+    thick_share     share of the digital lines with very thick letters; half of the headlines and white letters have them
     min_steps    the empty space leaves the line at least this many recognizer steps (8 px each at 48 px high); 0 = no limit
 
     digital    textbook and newspaper PDFs: clean, dark grey ink; a few lines on a tint or white on a colour
@@ -1158,8 +1221,12 @@ def add_page_look(img, looks, stamp=None, white_share=0.03, loose_share=0.0, min
         if stamp is not None:  # letterheads are dark letters on white paper
             shares[:3], shares[5] = [0, 0, 0], 0
         kind = random.choices(['white letters', 'tint', 'colour', 'black', 'grey', 'headline'], shares)[0]
+        thick = (thick_share and stamp is None
+                 and random.random() < (0.5 if kind in ('white letters', 'headline') else thick_share))
+        if thick:
+            layers = [_thicker(layers[0], random.uniform(0.19, 0.245))]
         if kind == 'white letters':
-            if loose_share and random.random() < 0.5:  # headlines on a colour are bold
+            if loose_share and not thick and random.random() < 0.5:  # headlines on a colour are bold
                 layers = [l.filter(ImageFilter.MinFilter(3)) for l in layers]
             ink, paper = paper, near(random.choice([(238, 33, 38), (46, 171, 225), (0, 173, 239), (0, 140, 123), (245, 130, 32),
                                                     (65, 173, 73)]), 12)
@@ -1168,7 +1235,8 @@ def add_page_look(img, looks, stamp=None, white_share=0.03, loose_share=0.0, min
         elif kind == 'colour':
             ink = near(random.choice([(238, 33, 38), (230, 80, 150), (0, 110, 180), (0, 130, 110)]), 12)
         elif kind == 'headline':  # colours of 6 newspaper headlines and of textbook titles
-            layers = [l.filter(ImageFilter.MinFilter(5 if h > 100 and random.random() < 0.4 else 3)) for l in layers]
+            if not thick:
+                layers = [l.filter(ImageFilter.MinFilter(5 if h > 100 and random.random() < 0.4 else 3)) for l in layers]
             ink = near(random.choice([(1, 173, 237), (46, 171, 224), (63, 77, 158), (224, 45, 50), (0, 138, 71)]), 12)
         elif kind == 'black':
             ink = near((0, 0, 0), 4)
@@ -1215,7 +1283,8 @@ def apply_realworld_augmentations(img, preset_name, stamp=None, text=''):
         return add_page_look(img, p['looks'], stamp, p.get('white_share', 0.03), p.get('loose_share', 0.0),
                              min_steps=p.get('steps_per_char', 0) * _steps_needed(text),
                              disc=stamp is not None and any(c in CIRCLED for c in text),
-                             italic_share=p.get('italic_share', 0.0), headline_share=p.get('headline_share', 0.0))
+                             italic_share=p.get('italic_share', 0.0), headline_share=p.get('headline_share', 0.0),
+                             thick_share=p.get('thick_share', 0.0))
 
     # 2. Real-world augmentations
     if p.get('paper_texture_prob', 0) > 0 and random.random() < p['paper_texture_prob']:
@@ -1607,15 +1676,17 @@ def _render_sample(text):
         if stamped and attempt < 10:
             drawn = render_stamped(text, random.choice(fonts), random.choice(cfg['font_sizes']), sec,
                                    cfg['sec_font_paths'], [f for f in cfg['font_paths'] if _is_bold(f)] or cfg['font_paths'],
-                                   look.get('wide_stamp_share', 0.0))
+                                   look.get('wide_stamp_share', 0.0), look.get('date_form_share', 0.0),
+                                   look.get('month_stamp_share', 0.0))
             if drawn:
                 return drawn
             continue
         if any(c in CIRCLED for c in text):
+            letters = 'circled_letter_share' in look and random.random() < look['circled_letter_share']
             drawn = render_circled(shown, random.choice(fonts), random.choice(cfg['font_sizes']), sec, own_digits, gap,
-                                   colour='looks' in look)
+                                   colour='looks' in look and not letters, letters=letters)
             if drawn and drawn[0]:
-                return *drawn, text
+                return *drawn, text.translate(CIRCLES_TO_LETTERS) if letters else text
             continue
         wide = cfg['wide_spaces'] > 0 and random.random() < cfg['wide_spaces']
         img = render_line(widen_spaces(shown) if wide else shown, random.choice(fonts), random.choice(cfg['font_sizes']),
@@ -1784,7 +1855,7 @@ Examples:
                         help=('Augmentation preset. Overrides --noise/--blur/--augment and '
                               'enables real-world augmentations (JPEG artifacts, paper texture, '
                               'uneven illumination, colored ink). '
-                              'Choices: clean | scan-mild | scan-heavy | real-match | doc-scan | real-pages | real-pages-v2 | real-pages-v3 | real-pages-v4. '
+                              'Choices: clean | scan-mild | scan-heavy | real-match | doc-scan | real-pages | real-pages-v2 | real-pages-v3 | real-pages-v4 | real-pages-v5. '
                               'real-match is calibrated from Phase 1 analysis of 50 real '
                               'Lao document lines (noise_σ=11.75, contrast=0.773).'))
 
@@ -1808,8 +1879,8 @@ Examples:
                         help='Probability multiplier for morphology erosion/dilation (default: 0.15). Set to 0 to disable.')
 
     # Font rendering
-    parser.add_argument('--font_size_min', type=int, help='Min font size (default: 28; real-pages, -v2 to -v4: 42)')
-    parser.add_argument('--font_size_max', type=int, help='Max font size (default: 48; real-pages, -v2 to -v4: 64)')
+    parser.add_argument('--font_size_min', type=int, help='Min font size (default: 28; real-pages, -v2 to -v5: 42)')
+    parser.add_argument('--font_size_max', type=int, help='Max font size (default: 48; real-pages, -v2 to -v5: 64)')
     parser.add_argument('--max_line_chars', type=int, default=200, help='Max chars per line')
 
     # Output format
